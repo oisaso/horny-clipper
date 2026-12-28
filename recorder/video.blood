@@ -4,6 +4,8 @@ namespace recorder
 
 /// How often to look at which window is in use.
 priv const LOOK: i64 = clip.SECOND / 4
+/// How long copying a display may give nothing before the game is recorded by its window.
+priv const STUBBORN: i64 = 5 * clip.SECOND
 /// A picture that has not changed is repeated this often, so clips can start anywhere.
 priv const REPEAT: i64 = clip.SECOND / 2
 
@@ -89,6 +91,8 @@ priv fn record(s: Shared) needs { win.Os, std.Unsafe } fails { win.Error } {
     let blank: u64 = 0
     // A game whose display cannot be copied while it fills it is recorded by window.
     let flat: u64 = 0
+    // Since when copying the display has given nothing, or 0.
+    let refused: i64 = 0
     let looked: i64 = 0
     let seen = win.Seen { hwnd: 0, monitor: 0 }
     let examined: i64 = 0
@@ -135,14 +139,11 @@ priv fn record(s: Shared) needs { win.Os, std.Unsafe } fails { win.Error } {
                 let there = if chooser.game is .Some(g) { win.Api.is_window(g.hwnd) != 0 && win.Api.is_iconic(g.hwnd) == 0 } else { false }
                 let fixed = if settings.display == 0 { 0 } else { win.monitor_number(gpu, settings.display) }
                 if front != 0 { chooser.update(at, seen, there, fixed) }
-                let want = chooser.target()
-                if chooser.game is .Some(g) {
-                    if g.hwnd == blank { want = .Display(g.monitor) } else if seen.alone && front == g.hwnd && g.hwnd != flat { want = .Screen { hwnd: g.hwnd, monitor: g.monitor } }
-                }
+                let want = chooser.capture(seen, front, blank, flat)
                 let ended = false
                 if input is .Some(i) {
                     ended = i.source.ended
-                    if ended && i.pictures == 0 { if want is .Screen { hwnd, .. } { flat = hwnd; want = .Window(hwnd) } }
+                    if i.pictures > 0 { refused = 0 }
                 }
                 if current != .Some(want) || input.is_none() || ended {
                     if std.mem.take(mut input) is .Some(old) { old.close() }
@@ -156,7 +157,10 @@ priv fn record(s: Shared) needs { win.Os, std.Unsafe } fails { win.Error } {
                     s.control.with { mut c => c.target = if want is .Screen { hwnd, .. } { .Window(hwnd) } else { want }; c.source = name.clone(); c.game = pid }
                     // A window can vanish between being seen and being captured: try again soon.
                     input = try { .Some(Input { source: win.Source.open(gpu, want, if blurs { CAPTURED } else { plan.fps }, true)?, opened: at }) } catch { win.Error { .. } => .None }
-                    if want is .Screen { hwnd, .. } { if input.is_none() { flat = hwnd } }
+                    // Windows refuses for a moment while a game starts or the display changes.
+                    if want is .Screen { hwnd, .. } {
+                        if refused == 0 { refused = at } else if at - refused > STUBBORN { flat = hwnd; refused = 0 }
+                    } else { refused = 0 }
                 }
                 let _ = s.ring.try_with { mut r => s.page.set(.Seconds, r.seconds()); s.page.set(.Bytes, r.video.bytes() + r.audio.bytes()) }
                 s.page.set(.Frames, frames)
@@ -188,9 +192,10 @@ priv fn record(s: Shared) needs { win.Os, std.Unsafe } fails { win.Error } {
                     } catch { win.Error { .. } => true }
                     f.close()
                     if trouble && gpu.lost() { i.close(); fail win.Error { what: "keep using the graphics card, which was reset", hr: 0x887a_0005u32 } }
-                } else if i.pictures == 0 && at - i.opened > 2 * clip.SECOND {
-                    if current is .Some(.Window(hwnd)) { blank = hwnd; current = .None }
-                    if current is .Some(.Screen { hwnd, .. }) { flat = hwnd; current = .None }
+                } else if i.pictures == 0 {
+                    let waited = at - i.opened
+                    if current is .Some(.Window(hwnd)) { if waited > 2 * clip.SECOND { blank = hwnd; current = .None } }
+                    if current is .Some(.Screen { hwnd, .. }) { if waited > STUBBORN { flat = hwnd; current = .None } }
                 }
                 input = .Some(move i)
             }

@@ -7,7 +7,8 @@ pub struct Seen {
     pub monitor: u64
     /// The game's name, when the window belongs to one.
     pub game: Option<str> = .None
-    /// Whether it may have the whole display to itself, past the part of Windows that draws over it.
+    /// Whether it fills its display. A game that does, borderless ones too, may be shown past the part of
+    /// Windows that draws over it.
     pub alone: bool = false
 }
 
@@ -118,11 +119,7 @@ pub fn look_at(hwnd: u64) -> Seen needs { Os, std.Unsafe } {
     if path.len() == 0 { return move seen }
     let fills = fills_display(hwnd, monitor)
     seen.game = clip.game_name(path, window_title(hwnd), listed_as_game(path), fills)
-    let class = Vec.filled(64, 0u16)
-    let _ = Api.class_name(hwnd, mut class.view_of_mut(), 64)
-    // The two libraries that OpenGL games such as Minecraft make their windows with.
-    let library = narrow(class.view_of())
-    seen.alone = fills && (library == "LWJGL" || library == "GLFW30")
+    seen.alone = fills
     move seen
 }
 

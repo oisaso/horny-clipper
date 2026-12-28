@@ -69,7 +69,6 @@ pub shareable extern service Api {
     fn foreground_window() -> u64 = "GetForegroundWindow";
     fn window_process(hwnd: u64, mut pid: u32) -> u32 = "GetWindowThreadProcessId";
     fn window_text(hwnd: u64, @ptr mut out: [u16], n: i32) -> i32 = "GetWindowTextW";
-    fn class_name(hwnd: u64, @ptr mut out: [u16], n: i32) -> i32 = "GetClassNameW";
     fn is_window(hwnd: u64) -> i32 = "IsWindow";
     fn is_iconic(hwnd: u64) -> i32 = "IsIconic";
     fn is_visible(hwnd: u64) -> i32 = "IsWindowVisible";
