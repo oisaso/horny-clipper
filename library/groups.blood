@@ -1,0 +1,263 @@
+/// Which clips are shown, in which order and under which names. All of it is worked out here from the
+/// list of clips, so what is drawn, pressed and selected is one and the same list.
+namespace library
+
+@derive(Copy, Eq) pub enum GroupBy { DayGame, Day, Game }
+@derive(Copy, Eq) pub enum SortBy { Newest, Oldest, Longest, Largest, Name }
+
+pub const GROUPINGS: [(GroupBy, str); 3] = [(.DayGame, "Day + Game"), (.Day, "Day"), (.Game, "Game")]
+pub const SORTS: [(SortBy, str); 5] = [(.Newest, "Newest"), (.Oldest, "Oldest"), (.Longest, "Longest"), (.Largest, "Largest"), (.Name, "A\u{2013}Z")]
+
+pub fn SortBy.name(s: SortBy) -> str { for (v, n) in SORTS { if v == s { return n.clone() } }; "" }
+
+/// Clips from `first` to `end` under one name, and a few quiet words after it.
+@derive(Eq) pub struct Group { pub first: u64, pub end: u64, pub title: str, pub note: str = "" }
+
+/// A game and how many clips it has: in all, and among those that are found.
+@derive(Eq) pub struct Game { pub name: str, pub all: u64, pub found: u64, pub last: i64 }
+
+/// What an order is made of, so that nothing is worked out twice while sorting.
+priv struct Key { at: u64, day: i64, game: str, title: str, saved: i64, seconds: f64, bytes: u64, path: str }
+
+priv fn order_of(a: Key, b: Key, sort: SortBy) -> std.Ordering {
+    let newest = b.saved.cmp(a.saved)
+    let by = match sort {
+        .Newest => newest
+        .Oldest => a.saved.cmp(b.saved)
+        .Longest => if a.seconds > b.seconds { std.Ordering.Less } else if a.seconds < b.seconds { std.Ordering.Greater } else { std.Ordering.Equal }
+        .Largest => b.bytes.cmp(a.bytes)
+        .Name => a.title.cmp(b.title)
+    }
+    by.then(newest).then(a.path.cmp(b.path))
+}
+
+/// The clips in the order they are shown in: groups first, then `sort` inside each. Days go from the newest,
+/// the games of a day by name, and games alone by their newest clip.
+pub fn arrange(items: [Item], group: GroupBy, sort: SortBy, zone: i64) -> Vec<Item> {
+    let latest = Map.new<str, i64>()
+    let keys: Vec<Key> = []
+    for i in 0..items.len() {
+        let item = items[i]
+        let game = std.text.ascii_lower_str(item.source)
+        let before = latest.lookup(game)
+        let newer = if before is .Some(t) { item.saved > t } else { true }
+        if newer { latest.insert(game.clone(), item.saved) }
+        keys.push(Key { at: i, day: day_of(item.saved, zone), game, title: if sort == .Name { std.text.ascii_lower_str(title_of(item)) } else { "" }, saved: item.saved, seconds: item.seconds, bytes: item.bytes, path: item.path.clone() })
+    }
+    keys.sort_by({ a, b =>
+        let first = match group {
+            .DayGame => b.day.cmp(a.day).then(a.game.cmp(b.game))
+            .Day => b.day.cmp(a.day)
+            .Game => if a.game == b.game { std.Ordering.Equal } else { latest.lookup(b.game).unwrap_or(0).cmp(latest.lookup(a.game).unwrap_or(0)).then(a.game.cmp(b.game)) }
+        }
+        first.then(order_of(a, b, sort))
+    })
+    [items[k.at].clone() for k in keys]
+}
+
+/// Whether two clips are under the same name.
+priv fn together(a: Item, b: Item, group: GroupBy, zone: i64) -> bool {
+    let day = day_of(a.saved, zone) == day_of(b.saved, zone)
+    match group { .DayGame => day && a.source == b.source, .Day => day, .Game => a.source == b.source }
+}
+
+/// The names over clips that `arrange` has put in order. `today` is a day since 1970.
+pub fn groups_of(items: [Item], group: GroupBy, zone: i64, today: i64) -> Vec<Group> {
+    let out: Vec<Group> = []
+    let i: u64 = 0
+    while i < items.len() {
+        let end = i + 1
+        while end < items.len() && together(items[i], items[end], group, zone) { end += 1 }
+        let day = day_name(day_of(items[i].saved, zone), today)
+        out.push(match group {
+            .DayGame => Group { first: i, end, title: "${day} \u{b7} ${items[i].source}" }
+            .Day => {
+                let games = games_in(items[i..end])
+                let note = if games.len() < 2 { games[0].clone() } else if games.len() < 4 { joined(games) } else { "${games.len()} games" }
+                Group { first: i, end, title: day, note }
+            }
+            .Game => {
+                let (from, to) = (day_of(items[i].saved, zone), day_of(items[i].saved, zone))
+                for k in i..end { let d = day_of(items[k].saved, zone); from = std.num.min(from, d); to = std.num.max(to, d) }
+                Group { first: i, end, title: items[i].source.clone(), note: days_name(from, to, today) }
+            }
+        })
+        i = end
+    }
+    out
+}
+
+priv fn games_in(items: [Item]) -> Vec<str> {
+    let seen = Set.new<str>()
+    let out: Vec<str> = []
+    for i in items { if seen.insert(i.source.clone()) { out.push(i.source.clone()) } }
+    out.sort()
+    out
+}
+
+priv fn joined(names: [str]) -> str {
+    let out = ""
+    for i in 0..names.len() { out = if i == 0 { names[i].clone() } else { "${out}, ${names[i]}" } }
+    out
+}
+
+/// `Today`, `Dec 20`, `Dec 20\u{2013}22` or `Nov 30 \u{2013} Dec 2`.
+pub fn days_name(from: i64, to: i64, today: i64) -> str {
+    if from == to { return day_name(from, today) }
+    let (a, b, now) = (date_of(from), date_of(to), date_of(today))
+    let year = if b.year == now.year { "" } else { ", ${b.year}" }
+    if a.year != b.year { return "${MONTH_NAMES[a.month - 1][0..3]} ${a.year} \u{2013} ${MONTH_NAMES[b.month - 1][0..3]} ${b.year}" }
+    if a.month == b.month { return "${MONTH_NAMES[a.month - 1][0..3]} ${a.day}\u{2013}${b.day}${year}" }
+    "${MONTH_NAMES[a.month - 1][0..3]} ${a.day} \u{2013} ${MONTH_NAMES[b.month - 1][0..3]} ${b.day}${year}"
+}
+
+pub const MONTH_NAMES: [str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+
+@derive(Copy, Eq) pub struct Date { pub year: i64, pub month: u64, pub day: u64 }
+
+pub fn date_of(day: i64) -> Date {
+    let d = std.time.at_offset(std.time.Timestamp { ns: day * 86_400_000_000_000 }, 0).date
+    Date { year: d.year.to_i64(), month: d.month.to_u64(), day: d.day.to_u64() }
+}
+
+/// Days since 1970, local time. Rounded down also before then.
+pub fn day_of(ns: i64, zone: i64) -> i64 {
+    let s = ns / 1_000_000_000 + zone
+    if s >= 0 { s / 86_400 } else { (s - 86_399) / 86_400 }
+}
+
+/// `Today`, `Yesterday`, `December 22`, or `December 22, 2024` when that was not this year.
+pub fn day_name(day: i64, today: i64) -> str {
+    if day == today { return "Today" }
+    if day == today - 1 { return "Yesterday" }
+    let d = date_of(day)
+    let name = "${MONTH_NAMES[d.month - 1]} ${d.day}"
+    if d.year == date_of(today).year { name } else { "${name}, ${d.year}" }
+}
+
+/// `Dec 22`, for where there is little room.
+pub fn short_day(day: i64, today: i64) -> str {
+    if today - day < 2 && day <= today { return day_name(day, today) }
+    let d = date_of(day)
+    let name = "${MONTH_NAMES[d.month - 1][0..3]} ${d.day}"
+    if d.year == date_of(today).year { name } else { "${name}, ${d.year}" }
+}
+
+/// Every game of `all`, those with the most clips first and then the ones played last. `found` are the clips
+/// that the search and the favorites leave, before one game is picked.
+pub fn games_of(all: [Item], found: [Item]) -> Vec<Game> {
+    let at = Map.new<str, u64>()
+    let out: Vec<Game> = []
+    for i in all {
+        if at.lookup(i.source) is .Some(k) {
+            let g = out[k].clone()
+            g.all += 1
+            g.last = std.num.max(g.last, i.saved)
+            out[k] = move g
+        } else { at.insert(i.source.clone(), out.len()); out.push(Game { name: i.source.clone(), all: 1, found: 0, last: i.saved }) }
+    }
+    for i in found { if at.lookup(i.source) is .Some(k) { let g = out[k].clone(); g.found += 1; out[k] = move g } }
+    out.sort_by({ a, b => b.all.cmp(a.all).then(b.last.cmp(a.last)).then(a.name.cmp(b.name)) })
+    out
+}
+
+/// `18 clips \u{b7} 3 games \u{b7} 1.4 GB`, or `Showing 6 of 18 clips`.
+pub fn summary(all: [Item], shown: [Item], games: u64) -> str {
+    if shown.len() < all.len() { return "Showing ${shown.len()} of ${counted(all.len(), "clip")}" }
+    let bytes: u64 = 0
+    for i in all { bytes += i.bytes }
+    "${counted(all.len(), "clip")} \u{b7} ${counted(games, "game")} \u{b7} ${size_name(bytes)}"
+}
+
+priv const DAY: i64 = 86_400_000_000_000
+/// 2026-12-26 12:00 UTC.
+priv const NOON: i64 = 20_813 * DAY + DAY / 2
+
+priv fn made(game: str, name: str, saved: i64, seconds: f64, bytes: u64) -> Item {
+    let video = seconds > 0.0
+    Item { path: "C:\\V\\${game}\\${name}${if video { ".mp4" } else { ".png" }}", source: game.clone(), video, bytes, saved, seconds, marks: [], place: "" }
+}
+
+/// Three games over four days, with two screenshots, newest first as `scan` lists them.
+pub fn some_items() -> Vec<Item> {
+    [
+        made("Overwatch", "zen", NOON, 30.0, 500), made("Counter-Strike 2", "ace", NOON - 60_000_000_000, 12.0, 900), made("Overwatch", "Bastion", NOON - 120_000_000_000, 60.0, 100)
+        made("Desktop", "shot", NOON - 180_000_000_000, 0.0, 50), made("Overwatch", "late", NOON - DAY, 5.0, 700), made("Desktop", "old", NOON - 4 * DAY, 9.0, 300)
+        made("Counter-Strike 2", "newyear", NOON - 400 * DAY, 45.0, 800), made("Counter-Strike 2", "pic", NOON - 400 * DAY - 1_000_000_000, 0.0, 20)
+    ]
+}
+
+priv fn names(items: [Item]) -> str {
+    let out = ""
+    for i in items { out = "${out}${if out.len() > 0 { " " } else { "" }}${stem(i.path)}" }
+    out
+}
+
+test "clips are grouped by day and game, by day, or by game" {
+    let items = some_items()
+    let today = day_of(NOON, 0)
+    let a = arrange(items, .DayGame, .Newest, 0)
+    assert names(a) == "ace shot zen Bastion late old newyear pic"
+    let g = groups_of(a, .DayGame, 0, today)
+    assert [x.title.clone() for x in g] == ["Today \u{b7} Counter-Strike 2", "Today \u{b7} Desktop", "Today \u{b7} Overwatch", "Yesterday \u{b7} Overwatch", "December 22 \u{b7} Desktop", "November 21, 2025 \u{b7} Counter-Strike 2"]
+    assert g[2].first == 2 && g[2].end == 4 && g[5].end == 8
+    let d = groups_of(arrange(items, .Day, .Newest, 0), .Day, 0, today)
+    assert d.len() == 4 && d[0].title == "Today" && d[0].note == "Counter-Strike 2, Desktop, Overwatch" && d[0].end == 4 && d[1].note == "Overwatch"
+    let b = arrange(items, .Game, .Newest, 0)
+    let e = groups_of(b, .Game, 0, today)
+    assert [x.title.clone() for x in e] == ["Overwatch", "Counter-Strike 2", "Desktop"] && e[0].note == "Dec 25\u{2013}26" && e[1].note == "Nov 2025 \u{2013} Dec 2026"
+    assert groups_of([], .DayGame, 0, today).len() == 0 && arrange([], .Game, .Name, 0).len() == 0
+}
+
+test "each order holds inside every group, and every clip is there once" {
+    let items = some_items()
+    assert names(arrange(items, .Day, .Oldest, 0)) == "shot Bastion ace zen late old pic newyear"
+    assert names(arrange(items, .Day, .Longest, 0)) == "Bastion zen ace shot late old newyear pic"
+    assert names(arrange(items, .Day, .Largest, 0)) == "ace zen Bastion shot late old newyear pic"
+    assert names(arrange(items, .Day, .Name, 0)) == "ace Bastion shot zen late old newyear pic"
+    assert names(arrange(items, .Game, .Longest, 0)) == "Bastion zen late newyear ace pic old shot"
+    for (how, _) in GROUPINGS {
+        for (sort, _) in SORTS {
+            for zone in [-43_200i64, 0, 3600, 50_400] {
+                let a = arrange(items, how, sort, zone)
+                assert a.len() == items.len()
+                for i in items { assert a.any({ x => x.path == i.path }) }
+                let end: u64 = 0
+                // Contiguous, none empty, and no name twice.
+                let seen = Set.new<str>()
+                for g in groups_of(a, how, zone, day_of(NOON, zone)) { assert g.first == end && g.end > g.first && seen.insert(g.title.clone()); end = g.end }
+                assert end == a.len()
+            }
+        }
+    }
+}
+
+test "clips that are alike keep one order" {
+    let twins = [made("G", "b", NOON, 5.0, 5), made("G", "a", NOON, 5.0, 5), made("G", "c", NOON + 1, 5.0, 5)]
+    for (sort, _) in SORTS { if sort != .Oldest && sort != .Name { assert names(arrange(twins, .Day, sort, 0)) == "c a b" } }
+    assert names(arrange(twins, .Day, .Name, 0)) == "a b c"
+}
+
+test "a day ends at midnight where the user is" {
+    // 23:30 UTC is the next day an hour east.
+    let late = 20_812 * DAY + 84_600 * 1_000_000_000
+    assert day_of(late, 0) == 20_812 && day_of(late, 3600) == 20_813 && day_of(late, 1799) == 20_812 && day_of(late, 1800) == 20_813
+    assert day_of(-1_000_000_000, 0) == -1
+    let items = [made("G", "after", late + 3_600_000_000_000, 1.0, 1), made("G", "before", late, 1.0, 1)]
+    assert groups_of(items, .Day, 0, 20_813).len() == 2 && groups_of(items, .Day, 3600, 20_813).len() == 1
+}
+
+test "days say their year when it is another" {
+    let today = day_of(NOON, 0)
+    assert day_name(today, today) == "Today" && day_name(today - 1, today) == "Yesterday" && day_name(today - 4, today) == "December 22"
+    assert day_name(today - 365, today) == "December 26, 2025"
+    assert days_name(today - 6, today - 4, today) == "Dec 20\u{2013}22" && days_name(today - 30, today, today) == "Nov 26 \u{2013} Dec 26" && days_name(today, today, today) == "Today"
+}
+
+test "games are counted among what is found, and keep their places" {
+    let items = some_items()
+    let g = games_of(items, items[0..3])
+    assert [x.name.clone() for x in g] == ["Overwatch", "Counter-Strike 2", "Desktop"]
+    assert g[0].all == 3 && g[0].found == 2 && g[1].found == 1 && g[2].all == 2 && g[2].found == 0
+    assert summary(items, items, 3) == "8 clips \u{b7} 3 games \u{b7} 3 KB" && summary(items, items[0..1], 3) == "Showing 1 of 8 clips"
+}

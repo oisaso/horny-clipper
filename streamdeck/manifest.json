@@ -1,0 +1,143 @@
+{
+  "$schema": "https://schemas.elgato.com/streamdeck/plugins/manifest.json",
+  "UUID": "com.dockz.hornyclipper",
+  "Name": "Horny Clipper",
+  "Version": "0.0.0.0",
+  "Author": "dockz",
+  "Description": "Clip the last seconds or minutes of your game or desktop, record for as long as you like, mark moments, or take a screenshot, with Horny Clipper.",
+  "URL": "https://github.com/oisaso/horny-clipper",
+  "Category": "Horny Clipper",
+  "CategoryIcon": "images/category",
+  "Icon": "images/plugin",
+  "CodePath": "HornyClipperDeck.exe",
+  "SDKVersion": 2,
+  "Software": {
+    "MinimumVersion": "6.5"
+  },
+  "OS": [
+    {
+      "Platform": "windows",
+      "MinimumVersion": "10"
+    }
+  ],
+  "Actions": [
+    {
+      "UUID": "com.dockz.hornyclipper.clip10",
+      "Name": "Clip 10 seconds",
+      "Icon": "images/clip",
+      "Tooltip": "Saves the last 10 seconds of your game or desktop",
+      "Controllers": [
+        "Keypad"
+      ],
+      "DisableAutomaticStates": true,
+      "States": [
+        {
+          "Image": "images/clip10",
+          "ShowTitle": true
+        }
+      ]
+    },
+    {
+      "UUID": "com.dockz.hornyclipper.clip30",
+      "Name": "Clip 30 seconds",
+      "Icon": "images/clip",
+      "Tooltip": "Saves the last 30 seconds of your game or desktop",
+      "Controllers": [
+        "Keypad"
+      ],
+      "DisableAutomaticStates": true,
+      "States": [
+        {
+          "Image": "images/clip30",
+          "ShowTitle": true
+        }
+      ]
+    },
+    {
+      "UUID": "com.dockz.hornyclipper.clip60",
+      "Name": "Clip 1 minute",
+      "Icon": "images/clip",
+      "Tooltip": "Saves the last minute of your game or desktop",
+      "Controllers": [
+        "Keypad"
+      ],
+      "DisableAutomaticStates": true,
+      "States": [
+        {
+          "Image": "images/clip60",
+          "ShowTitle": true
+        }
+      ]
+    },
+    {
+      "UUID": "com.dockz.hornyclipper.clip120",
+      "Name": "Clip 2 minutes",
+      "Icon": "images/clip",
+      "Tooltip": "Saves the last 2 minutes of your game or desktop",
+      "Controllers": [
+        "Keypad"
+      ],
+      "DisableAutomaticStates": true,
+      "States": [
+        {
+          "Image": "images/clip120",
+          "ShowTitle": true
+        }
+      ]
+    },
+    {
+      "UUID": "com.dockz.hornyclipper.record",
+      "Name": "Record",
+      "Icon": "images/dot",
+      "Tooltip": "Starts a recording, and stops it. The key is red while Horny Clipper records",
+      "Controllers": [
+        "Keypad"
+      ],
+      "DisableAutomaticStates": true,
+      "States": [
+        {
+          "Name": "Not recording",
+          "Image": "images/record",
+          "ShowTitle": true
+        },
+        {
+          "Name": "Recording",
+          "Image": "images/recording",
+          "ShowTitle": true
+        }
+      ]
+    },
+    {
+      "UUID": "com.dockz.hornyclipper.mark",
+      "Name": "Marker",
+      "Icon": "images/flag",
+      "Tooltip": "Marks this moment, so you find it in your clips and recordings",
+      "Controllers": [
+        "Keypad"
+      ],
+      "DisableAutomaticStates": true,
+      "States": [
+        {
+          "Image": "images/mark",
+          "ShowTitle": true
+        }
+      ]
+    },
+    {
+      "UUID": "com.dockz.hornyclipper.screenshot",
+      "Name": "Screenshot",
+      "Icon": "images/shot",
+      "Tooltip": "Takes a screenshot of your game or desktop",
+      "Controllers": [
+        "Keypad"
+      ],
+      "DisableAutomaticStates": true,
+      "States": [
+        {
+          "Image": "images/screenshot",
+          "ShowTitle": true
+        }
+      ]
+    }
+  ]
+}

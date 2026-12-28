@@ -1,0 +1,79 @@
+/// Where this copy of Horny Clipper keeps things. A build that is only being tried out, from a pull request or
+/// `main`, is installed in place of the released Horny Clipper and works with the same hotkeys and Stream Deck
+/// buttons. It has `dev.json` beside it, and settings and clips of its own, so that whatever it does
+/// with them, the released Horny Clipper finds its own as it left them.
+namespace win
+
+/// Beside the programs of a dev build. Says which one it is.
+pub const DEV_FILE: str = "dev.json"
+
+/// `C:\a\b.exe` to `C:\a`.
+pub fn folder_of(path: str) -> str {
+    let end: u64 = 0
+    for i in 0..path.len() { if path.byte(i) == '\\' { end = i } }
+    path[0..end].clone()
+}
+
+/// Whether this is a dev build.
+pub fn is_dev() -> bool needs { Os } {
+    // INVALID_FILE_ATTRIBUTES
+    Api.file_attributes(wide("${folder_of(program_path())}\\${DEV_FILE}").view_of()) != 0xffff_ffff
+}
+
+priv fn settings_of(dev: bool) -> str needs { Os, std.Unsafe } { "${known_folder(FOLDER_ROAMING)}\\${if dev { "Horny Clipper Dev" } else { "Horny Clipper" }}\\settings.json" }
+
+pub fn settings_path() -> str needs { Os, std.Unsafe } { settings_of(is_dev()) }
+
+/// Where the user's own sound for an event and the picture behind the window are kept, as `clip.wav_of` and the
+/// library made them.
+pub fn sound_path(event: u64) -> str needs { Os, std.Unsafe } { "${folder_of(settings_path())}\\sound${event}.wav" }
+pub fn picture_path() -> str needs { Os, std.Unsafe } { "${folder_of(settings_path())}\\background.png" }
+
+/// The settings. A dev build starts with those of the released Horny Clipper.
+pub fn load_settings() -> clip.Settings needs { Os, std.Unsafe, std.sys.Fs } {
+    let dev = is_dev()
+    if text_of(settings_of(dev)) is .Some(text) { return clip.Settings.read(text) }
+    if !dev { return clip.Settings.read("{}") }
+    let s = clip.Settings.read(text_of(settings_of(false)) ?? "{}")
+    // Beside the clips folder the user picked, and not in it.
+    if s.folder.len() > 0 { s.folder = "${s.folder} Dev" }
+    move s
+}
+
+/// Writes the settings. False when that failed.
+pub fn save_settings(s: clip.Settings) -> bool needs { Os, std.Unsafe, std.sys.Fs } {
+    let path = settings_path()
+    try {
+        std.sys.Fs.make_dir_all(folder_of(path))?
+        let bytes: Vec<u8> = []
+        bytes.push_str(std.json.encode(s))
+        std.sys.Fs.write(path, bytes)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn text_of(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read_text(path)?) } catch { std.sys.IoError { .. } | std.Malformed { .. } => .None }
+}
+
+/// Before the released Horny Clipper gives way to a dev build: that starts with the settings as they are now,
+/// not as they were the last time. Its clips stay.
+pub fn forget_dev_settings() needs { Os, std.Unsafe, std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove(settings_of(true))?; true } catch { std.sys.IoError { .. } => false }
+}
+
+/// Where the released Horny Clipper keeps its clips, for a dev build to copy some there.
+pub fn stable_clips_folder() -> str needs { Os, std.Unsafe, std.sys.Fs } {
+    let s = clip.Settings.read(text_of(settings_of(false)) ?? "{}")
+    if s.folder.len() > 0 { s.folder.clone() } else { "${known_folder(FOLDER_VIDEOS)}\\Horny Clipper" }
+}
+
+/// Copies a file, keeping when it was saved. Not over another.
+pub fn copy_file(from: str, to: str) -> bool needs { Os } { Api.copy_file(wide(from).view_of(), wide(to).view_of(), 1) != 0 }
+
+/// Where clips go when the user picked no folder.
+pub fn clips_folder() -> str needs { Os, std.Unsafe } { "${known_folder(FOLDER_VIDEOS)}\\${if is_dev() { "Horny Clipper Dev" } else { "Horny Clipper" }}" }
+
+test "a program's folder" {
+    assert folder_of("C:\\a\\b.exe") == "C:\\a" && folder_of("b.exe") == ""
+}

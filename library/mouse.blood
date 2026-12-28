@@ -1,0 +1,207 @@
+/// What the toolkit lacks of the mouse and keyboard. It moves 24 points for a notch of the wheel where
+/// Windows programs move about 100, does not hear the right button, and knows only some keys. This
+/// sits in front of its window, hands it bigger turns, remembers where the right button was pressed,
+/// and keeps the keys to itself while a hotkey is being chosen.
+namespace library
+
+priv const WHEEL: u32 = 0x20a
+priv const RIGHT_UP: u32 = 0x205
+priv const FASTER: i32 = 4
+/// "VialProc" and its NUL, for the window property that holds the toolkit's own procedure.
+priv const PROPERTY: [u16; 9] = [86, 105, 97, 108, 80, 114, 111, 99, 0]
+/// "VialMenu" and its NUL, for the window property that holds the last right click.
+priv const MENU: [u16; 9] = [86, 105, 97, 108, 77, 101, 110, 117, 0]
+
+/// "VialKeys": there while a hotkey is being chosen. "VialKey": what was pressed.
+priv const CHOOSING: [u16; 9] = [86, 105, 97, 108, 75, 101, 121, 115, 0]
+priv const CHOSEN: [u16; 8] = [86, 105, 97, 108, 75, 101, 121, 0]
+priv const GAVE_UP: u64 = 1 << 33
+
+/// "VialHide": there while the pointer is not to be seen over the window.
+priv const HIDE: [u16; 9] = [86, 105, 97, 108, 72, 105, 100, 101, 0]
+
+/// "VialFilm": 1 while a clip is open, and 2 once F11 was pressed then. The toolkit would fill the screen with
+/// the whole window.
+priv const FILM: [u16; 9] = [86, 105, 97, 108, 70, 105, 108, 109, 0]
+
+/// "VialOpen": the path that another copy of this program was asked to show, in memory of this one.
+priv const OPEN: [u16; 9] = [86, 105, 97, 108, 79, 112, 101, 110, 0]
+priv const COPY_DATA: u32 = 0x4a
+/// What the copied data is: a path, in UTF-16 without its NUL.
+priv const OPEN_PATH: u64 = 0x5669_616c_4f70_656e
+
+/// "VialGlide": there while the page takes the wheel itself, to glide. "VialTurn": how far it was turned since,
+/// with `TURNED` added so that none at all is told from back to where it was.
+priv const GLIDES: [u16; 10] = [86, 105, 97, 108, 71, 108, 105, 100, 101, 0]
+priv const TURN: [u16; 9] = [86, 105, 97, 108, 84, 117, 114, 110, 0]
+priv const TURNED: i64 = 1 << 32
+/// How far one notch, which is 120, goes.
+priv const NOTCH: f32 = 96.0
+
+@c_fn("vein_library_proc")
+pub fn wheel_proc(hwnd: u64, msg: u32, w: u64, l: u64) -> u64 needs { win.Api } {
+    let old = win.Api.get_prop(hwnd, PROPERTY)
+    // COPYDATASTRUCT: what it is, how many bytes, and where they are until this returns.
+    if msg == COPY_DATA && word(l) == OPEN_PATH {
+        let bytes = word(l + 8) & 0xffff_ffff
+        let copy = win.Api.calloc(1, bytes + 2)
+        if copy != 0 {
+            win.Api.copy_mem(copy, word(l + 16), bytes)
+            let before = win.Api.remove_prop(hwnd, OPEN)
+            if before != 0 { win.Api.mem_free(before) }
+            let _ = win.Api.set_prop(hwnd, OPEN, copy)
+        }
+        return 1
+    }
+    // WM_SETCURSOR over the window's inside.
+    if msg == 0x20 && l & 0xffff == 1 && win.Api.get_prop(hwnd, HIDE) != 0 { let _ = win.Api.set_cursor(0); return 1 }
+    // Not again while it is held down.
+    if (msg == 0x100 || msg == 0x101) && w == 0x7a && win.Api.get_prop(hwnd, FILM) != 0 {
+        if msg == 0x100 && l >> 30 & 1 == 0 { let _ = win.Api.set_prop(hwnd, FILM, 2) }
+        return 0
+    }
+    if msg == WHEEL && win.Api.get_prop(hwnd, GLIDES) != 0 {
+        let raw = (w >> 16 & 0xffff).to_i64()
+        let so_far = win.Api.get_prop(hwnd, TURN)
+        let _ = win.Api.set_prop(hwnd, TURN, ((if so_far == 0 { TURNED } else { so_far.to_i64() }) + (if raw >= 0x8000 { raw - 0x10000 } else { raw })).to_u64())
+        return 0
+    }
+    // The bit above the position tells a click in the corner from none.
+    if msg == RIGHT_UP { let _ = win.Api.set_prop(hwnd, MENU, l & 0xffff_ffff | 1 << 32) }
+    if win.Api.get_prop(hwnd, CHOOSING) != 0 {
+        // Another window was picked.
+        if msg == 0x8 { let _ = win.Api.set_prop(hwnd, CHOSEN, GAVE_UP) }
+        if msg >= 0x100 && msg <= 0x109 {
+            let key = w.to_u32()
+            // Print Screen is only heard when it is let go.
+            let pressed = msg == 0x100 || msg == 0x104 || (msg == 0x101 || msg == 0x105) && key == 0x2c
+            if pressed && key == 0x1b { let _ = win.Api.set_prop(hwnd, CHOSEN, GAVE_UP) }
+            else if pressed && !clip.is_modifier(key) {
+                let with = held(0x12, clip.ALT) | held(0x11, clip.CTRL) | held(0x10, clip.SHIFT) | held(0x5b, clip.WIN) | held(0x5c, clip.WIN)
+                let _ = win.Api.set_prop(hwnd, CHOSEN, 1 << 32 | with.to_u64() << 16 | (key & 0xffff).to_u64())
+            }
+            return 0
+        }
+    }
+    win.Api.call_window_proc(old, hwnd, msg, if msg == WHEEL { faster(w) } else { w }, l)
+}
+
+priv fn word(at: u64) -> u64 needs { win.Api } {
+    let b: [u8; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    let _ = win.Api.copy_out(mut b, at, 8)
+    let v: u64 = 0
+    for i in 0..8 { v |= b[i].to_u64() << (i * 8) }
+    v
+}
+
+/// Asks the window of the copy that runs to show this clip.
+pub fn ask_to_open(hwnd: u64, path: str) needs { win.Os, std.Unsafe } {
+    let units = std.utf16.utf8_to_utf16(path)
+    let text = win.zalloc(units.len() * 2 + 2)
+    for i in 0..units.len() { win.wr16(text, i * 2, units[i]) }
+    let data = win.zalloc(24)
+    win.wr64(data, 0, OPEN_PATH)
+    win.wr32(data, 8, (units.len() * 2).to_u32())
+    win.wr64(data, 16, text)
+    let _ = win.Api.send_message(hwnd, COPY_DATA, 0, data)
+    win.Api.mem_free(data)
+    win.Api.mem_free(text)
+}
+
+/// The path that another copy asked this window to show since the last call, or nothing.
+pub fn asked_to_open(hwnd: u64) -> str needs { win.Os, std.Unsafe } {
+    if hwnd == 0 { return "" }
+    let copy = win.Api.remove_prop(hwnd, OPEN)
+    if copy == 0 { return "" }
+    let path = win.narrow_at(copy)
+    win.Api.mem_free(copy)
+    path
+}
+
+priv fn held(key: i32, bit: u32) -> u32 needs { win.Api } { if win.Api.key_state(key) < 0 { bit } else { 0 } }
+
+/// Hides the pointer over the window, or shows it again the next time it moves.
+pub fn hide_pointer(hwnd: u64, on: bool) needs { win.Os } {
+    if hwnd == 0 { return }
+    if on { let _ = win.Api.set_prop(hwnd, HIDE, 1); let _ = win.Api.set_cursor(0) } else { let _ = win.Api.remove_prop(hwnd, HIDE) }
+}
+
+/// Keeps F11 from the toolkit while a clip is open.
+pub fn keep_f11(hwnd: u64, on: bool) needs { win.Os } {
+    if on { let _ = win.Api.set_prop(hwnd, FILM, 1) } else { let _ = win.Api.remove_prop(hwnd, FILM) }
+}
+
+/// Whether F11 was pressed since the last call.
+pub fn f11(hwnd: u64) -> bool needs { win.Os } {
+    if win.Api.get_prop(hwnd, FILM) != 2 { return false }
+    keep_f11(hwnd, true)
+    true
+}
+
+/// Keeps the keys from the toolkit while a hotkey is being chosen.
+pub fn choose_key(hwnd: u64, on: bool) needs { win.Os } {
+    let _ = win.Api.remove_prop(hwnd, CHOSEN)
+    if on { let _ = win.Api.set_prop(hwnd, CHOOSING, 1) } else { let _ = win.Api.remove_prop(hwnd, CHOOSING) }
+}
+
+@derive(Copy) pub enum Choice { Waiting, GaveUp, Keys { key: u32, with: u32 } }
+
+/// What was pressed since `choose_key`.
+pub fn chosen_key(hwnd: u64) -> Choice needs { win.Os } {
+    let v = win.Api.remove_prop(hwnd, CHOSEN)
+    if v == 0 { .Waiting } else if v == GAVE_UP { .GaveUp } else { .Keys { key: (v & 0xffff).to_u32(), with: (v >> 16 & 0xffff).to_u32() } }
+}
+
+/// The turn is the signed 16 bits above the low 16, which hold the keys.
+priv fn faster(w: u64) -> u64 {
+    let raw = (w >> 16 & 0xffff).to_i32()
+    let turn = std.num.clamp((if raw >= 0x8000 { raw - 0x10000 } else { raw }) * FASTER, -32_760, 32_760)
+    w & 0xffff | (if turn < 0 { turn + 0x10000 } else { turn }).to_u64() << 16
+}
+
+pub shareable extern service Wheel {
+    @c_symbol("vein_library_proc")
+    fn address() -> std.ffi.CFn<fn(u64, u32, u64, u64) -> u64>;
+}
+
+pub fn watch_mouse(hwnd: u64) needs { win.Os, Wheel } {
+    // GWLP_WNDPROC. The property first: messages arrive as soon as the procedure is changed.
+    let _ = win.Api.set_prop(hwnd, PROPERTY, win.Api.window_long(hwnd, -4))
+    let _ = win.Api.set_window_long(hwnd, -4, Wheel.address().raw())
+}
+
+/// Keeps the wheel from the toolkit, or gives it back.
+pub fn take_wheel(hwnd: u64, on: bool) needs { win.Os } {
+    if hwnd == 0 { return }
+    if on { let _ = win.Api.set_prop(hwnd, GLIDES, 1) } else { let _ = win.Api.remove_prop(hwnd, GLIDES); let _ = win.Api.remove_prop(hwnd, TURN) }
+}
+
+/// How far down the wheel was turned since the last call, in the toolkit's points.
+pub fn wheel_turned(hwnd: u64) -> f32 needs { win.Os } {
+    if hwnd == 0 { return 0.0 }
+    let turn = win.Api.remove_prop(hwnd, TURN)
+    if turn == 0 { 0.0 } else { (TURNED - turn.to_i64()).to_f32() / 120.0 * NOTCH }
+}
+
+/// Where the right button was pressed since the last call, in the toolkit's points.
+pub fn right_click(hwnd: u64) -> Option<(f32, f32)> needs { win.Os } {
+    if hwnd == 0 { return .None }
+    let l = win.Api.remove_prop(hwnd, MENU)
+    if l == 0 { return .None }
+    let scale = std.num.max(win.Api.window_dpi(hwnd), 96).to_f32() / 96.0
+    .Some(((l & 0xffff).to_f32() / scale, (l >> 16 & 0xffff).to_f32() / scale))
+}
+
+/// Where the pointer is, in the toolkit's points.
+pub fn pointer(hwnd: u64) -> (f32, f32) needs { win.Os } {
+    let at: [i32; 2] = [0, 0]
+    let _ = win.Api.cursor_pos(mut at)
+    let _ = win.Api.screen_to_client(hwnd, mut at)
+    let scale = std.num.max(win.Api.window_dpi(hwnd), 96).to_f32() / 96.0
+    (at[0].to_f32() / scale, at[1].to_f32() / scale)
+}
+
+test "a turn of the wheel goes further and keeps its direction" {
+    assert faster(120 << 16 | 4) == 480 << 16 | 4
+    assert faster((0x10000 - 120) << 16) == (0x10000 - 480) << 16
+}

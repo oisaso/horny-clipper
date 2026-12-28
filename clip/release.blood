@@ -1,0 +1,63 @@
+/// Releases as Velopack's packer lists them, and which of two versions is the newer one.
+namespace clip
+
+pub struct Release {
+    pub version: str, pub file: str, pub sha256: str, pub bytes: u64
+    /// The GitHub release it is a file of.
+    pub tag: str
+}
+
+/// The newest full package in a feed that is newer than `current`.
+pub fn newest(feed: str, current: str) -> Option<Release> fails { std.json.Bad } {
+    let best: Option<Release> = .None
+    let have = current.clone()
+    for a in std.json.decode<Feed>(feed)?.Assets {
+        if a.Type != "Full" || !newer(a.Version, have) || !safe_name(a.FileName) || a.SHA256.len() != 64 { continue }
+        have = a.Version.clone()
+        best = .Some(Release { version: a.Version.clone(), file: a.FileName.clone(), sha256: std.text.ascii_lower_str(a.SHA256), bytes: a.Size, tag: "v${a.Version}" })
+    }
+    best
+}
+
+@derive(std.Json) struct Feed { Assets: Vec<Asset> = [] }
+@derive(std.Json) struct Asset { Version: str = "", Type: str = "", FileName: str = "", SHA256: str = "", Size: u64 = 0 }
+
+/// The name becomes part of a path, so it must be nothing but a name.
+pub fn safe_name(s: str) -> bool {
+    for c in s.chars() { if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '.' || c == '-' || c == '_') { return false } }
+    s.ends_with(".nupkg")
+}
+
+/// Whether version `a` comes after `b`. Versions are three numbers.
+pub fn newer(a: str, b: str) -> bool {
+    let x = parts(a)
+    let y = parts(b)
+    for i in 0..3u64 { if x[i] != y[i] { return x[i] > y[i] } }
+    false
+}
+
+priv fn parts(v: str) -> [u64; 3] {
+    let out: [u64; 3] = [0, 0, 0]
+    let i: u64 = 0
+    for c in v.chars() {
+        if c == '.' { i += 1; if i > 2 { break } } else if c >= '0' && c <= '9' { out[i] = out[i] * 10 + (c - '0').to_u64() } else { break }
+    }
+    out
+}
+
+fn asset(v: str, kind: str) -> str {
+    "{\"PackageId\":\"HornyClipper\",\"Version\":\"${v}\",\"Type\":\"${kind}\",\"FileName\":\"HornyClipper-${v}-full.nupkg\",\"SHA1\":\"\",\"SHA256\":\"0123456789abcdef0123456789ABCDEF0123456789abcdef0123456789abcdef\",\"Size\":7}"
+}
+
+test "the newest full package wins, by number and not by text" {
+    let feed = "{\"Assets\":[${asset("0.1.9", "Full")},${asset("0.1.10", "Full")},${asset("0.1.11", "Delta")}]}"
+    let .Some(r) = newest(feed, "0.1.8")? else { assert false; return }
+    assert r.version == "0.1.10" && r.bytes == 7 && r.sha256.ends_with("cdef")
+    assert newest(feed, "0.1.10")?.is_none()
+    assert newest(feed, "0.2.0")?.is_none()
+}
+
+test "a package name cannot leave the packages folder" {
+    assert safe_name("HornyClipper-0.1.2-full.nupkg")
+    assert !safe_name("..\\..\\evil.nupkg") && !safe_name("a/b.nupkg") && !safe_name("evil.exe")
+}

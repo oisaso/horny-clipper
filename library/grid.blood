@@ -1,0 +1,488 @@
+/// The clips, under the names of their days and games. Only the ones on show are drawn and have their pictures in memory, so a
+/// folder with thousands of clips is as light as one with ten.
+namespace library
+
+/// One row: a group's name, or the clips from `first` to `end`.
+@derive(Copy, Eq) pub struct Line { pub top: f32, pub h: f32, pub first: u64, pub end: u64, pub names: bool }
+
+/// What the window showed when it was last drawn.
+@derive(Copy, Eq) pub struct Seen {
+    /// The clip under the pointer.
+    pub pointed: Option<u64> = .None
+    /// The clips on show.
+    pub first: u64 = 0
+    pub end: u64 = 0
+    /// How far down the list goes, and how tall the window's part of it is.
+    pub most: f32 = 0.0
+    pub tall: f32 = 1.0
+    /// The button with words about it that the pointer is on.
+    pub tip: Tip = .Nothing
+    /// The colour picker's field, and the colour it was opened from.
+    pub hex: ui.Id = ui.Id.none()
+    pub well: ui.Id = ui.Id.none()
+    /// The room there is for the open clip's picture.
+    pub room: Option<(f32, f32)> = .None
+}
+
+/// What has a few words about it while the pointer rests on it: buttons whose names alone could be
+/// mistaken for each other, and every setting.
+@derive(Copy, Eq) pub enum Tip {
+    Nothing, Link, Smear, Stable
+    Theme, Colour { slot: clip.Slot }, Cards, Style, Reset, Picture, PictureShown, Tunes, OwnTune
+    Hotkey, AddKey, Quality, Height, Fps, Mbps, Blur, Codec, Seconds, Display, Size, OpenAfter
+    Sound, Microphone, ClipSound, ScreenshotSound, Folder, Notify, Autostart, About, Builds
+}
+
+/// The header, the buttons under it, and where the list starts.
+pub const HEAD: f32 = 60.0
+priv const TOOLS_H: f32 = 84.0
+priv const TOP: f32 = HEAD + TOOLS_H
+priv const NAME_H: f32 = 52.0
+/// What is under a picture: a gap, two lines of words, and the gap to the next row.
+priv const WORDS_H: f32 = 67.0
+priv const BAR_W: f32 = 14.0
+
+/// Where every row goes. `ends` is where each group of clips ends, one after the other.
+pub fn lines(ends: [u64], across: u64, line_h: f32) -> Vec<Line> {
+    let out: Vec<Line> = []
+    let top: f32 = 0.0
+    let i: u64 = 0
+    for to in ends {
+        if to <= i { continue }
+        // The first name needs no room above it.
+        let h = if i == 0 { NAME_H - 10.0 } else { NAME_H }
+        out.push(Line { top, h, first: i, end: i, names: true })
+        top += h
+        while i < to {
+            let end = std.num.min(i + std.num.max(across, 1), to)
+            out.push(Line { top, h: line_h, first: i, end, names: false })
+            top += line_h
+            i = end
+        }
+    }
+    out
+}
+
+/// How tall the bar's grip is.
+priv fn Seen.grip_h(seen: Seen) -> f32 { std.num.min(std.num.max(seen.tall * seen.tall / (seen.tall + seen.most), 36.0), seen.tall) }
+
+/// Where the bar's grip starts and ends when the list is scrolled this far.
+pub fn Seen.grip(seen: Seen, scroll: f32) -> (f32, f32) {
+    let h = seen.grip_h()
+    let y = if seen.most <= 0.0 { 0.0 } else { std.num.clamp(scroll / seen.most, 0.0, 1.0) * (seen.tall - h) }
+    (y, y + h)
+}
+
+/// How far the list is scrolled when the bar's grip starts at `y`.
+pub fn Seen.scroll_at(seen: Seen, y: f32) -> f32 {
+    let room = seen.tall - seen.grip_h()
+    if room <= 0.0 { 0.0 } else { std.num.clamp(y / room, 0.0, 1.0) * seen.most }
+}
+
+/// How large clips are, and the words and tags on them.
+@derive(Copy) pub struct Size { least: f32, pub title: f32, meta: f32, pub tag: f32, corner: f32 }
+
+pub fn size_of(card_size: u32) -> Size {
+    match card_size {
+        0 => Size { least: 170.0, title: 12.5, meta: 12.0, tag: 11.0, corner: 12.0 }
+        1 => Size { least: 225.0, title: 13.0, meta: 12.0, tag: 11.5, corner: 14.0 }
+        _ => Size { least: 330.0, title: 14.5, meta: 12.5, tag: 12.5, corner: 16.0 }
+    }
+}
+
+priv fn fitting(room: f32, card_size: u32) -> u64 { std.num.max(((room + GAP) / (size_of(card_size).least + GAP)).to_u64(), 1) }
+
+/// How many clips are beside each other. Each size has another number than the next in any window, or
+/// choosing it would do nothing.
+priv fn across_of(card_size: u32, room: f32) -> u64 {
+    let cozy = std.num.max(fitting(room, 1), 2)
+    match card_size {
+        0 => std.num.max(fitting(room, 0), cozy + 1)
+        1 => cozy
+        _ => std.num.min(fitting(room, 2), cozy - 1)
+    }
+}
+
+pub fn grid(s: State, mut v: ui.View<Msg>) -> Seen {
+    let p = s.ink
+    let room = v.width() - EDGE * 2.0
+    // It comes in once the clips are there.
+    if !s.scanned && s.all.len() == 0 { return Seen {} }
+    if s.scanned && s.all.len() == 0 { empty(s, mut v); return Seen {} }
+    if s.all.len() > 0 { tools(s, room, mut v) }
+    if s.scanned && s.items.len() == 0 { nothing(s, mut v); return Seen {} }
+    let size = size_of(s.looks.card_size)
+    let across = across_of(s.looks.card_size, room)
+    let w = (room - GAP * (across - 1).to_f32()) / across.to_f32()
+    let ends: Vec<u64> = [g.end for g in s.groups]
+    let all = lines(ends, across, w * 9.0 / 16.0 + WORDS_H)
+    let seen = Seen { tall: std.num.max(v.height() - TOP, 1.0) }
+    let height = if all.len() == 0 { 0.0 } else { all[all.len() - 1].top + all[all.len() - 1].h + 8.0 }
+    seen.most = std.num.max(height - seen.tall, 0.0)
+    // The wheel glides. What the pointer holds stays under it.
+    let goal = std.num.min(s.scroll, seen.most)
+    let scroll = if s.glides { std.num.clamp(v.spring("scroll", goal, EASE), 0.0, seen.most) } else { goal }
+    let from: u64 = 0
+    while from < all.len() && all[from].top + all[from].h <= scroll { from += 1 }
+    let end = from
+    while end < all.len() && all[end].top < scroll + seen.tall { end += 1 }
+    if from < end { seen.first = all[from].first; seen.end = all[end - 1].end }
+    v.stack("clips", ui.Box { h: .Fill, style: v.style(rising(12.0, ui.Style { clip_children: true })) }) { mut v =>
+        let sides = v.style(ui.Style { pad: ui.Insets.xy(EDGE, 0.0) })
+        let top = if from < end { all[from].top - scroll } else { 0.0 }
+        v.list("rows", ui.Box { h: .Fill, style: sides }, ui.ListAt { first: from, end, anchor: from, top, sticky: .None, count: all.len() }) { mut v =>
+            for i in from..end {
+                let line = all[i]
+                if line.names { for g in s.groups { if g.first == line.first { name_row(p, g, line.h, room, mut v) } } }
+                else { v.row_at("line", line.first, ui.Box { h: .Fixed(line.h), gap: GAP }) { mut v => for k in line.first..line.end { if card(s, k, w, size, mut v) { seen.pointed = .Some(k) } } } }
+            }
+        }
+        if seen.most > 0.0 { bar(p, seen, scroll, mut v) }
+    }
+    v.on_input({ move e => match e.kind { .Wheel { dy, .. } => .Send(.Scroll(dy)), _ => .Pass } })
+    let none = ui.Mods {}
+    v.key(.PageUp, none, .Scroll(0.0 - seen.tall * 0.9))
+    v.key(.PageDown, none, .Scroll(seen.tall * 0.9))
+    v.key(.Up, none, .Scroll(-96.0))
+    v.key(.Down, none, .Scroll(96.0))
+    v.key(ui.KeyIn.Char { ch: 'f' }, ui.Mods { cmd: true }, .Search)
+    // The search needs the rest while it is typed in.
+    if s.typing { return seen }
+    v.key(.Home, none, .Scroll(-1.0e9))
+    v.key(.End, none, .Scroll(1.0e9))
+    v.key(ui.KeyIn.Char { ch: 'a' }, ui.Mods { cmd: true }, .SelectAll)
+    if s.selected.len() == 1 { v.key(ui.KeyIn.F { n: 2 }, none, .Rename) }
+    if s.selected.len() > 0 {
+        v.key(.Escape, none, .SelectNone)
+        v.key(.Delete, none, .Delete)
+    }
+    seen
+}
+
+/// The name over a group, how many clips it has, and a line to the end of the row.
+priv fn name_row(p: Ink, g: Group, h: f32, room: f32, mut v: ui.View<Msg>) {
+    let font = ui.Font.sized(16.0, ui.FACE_SEMIBOLD)
+    v.row_at("name", g.first, ui.Box { h: .Fixed(h), align: .End, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 10.0 } }) { mut v =>
+        v.row("words", ui.Box { h: .Fixed(24.0), align: .Center, gap: 10.0 }) { mut v =>
+            v.text("text", cut(mut v, g.title, font, room * 0.6), v.style(ui.Style { font, color: .Some(p.text) }))
+            v.describe_heading()
+            capsule(p, mut v, "count", "${g.end - g.first}")
+            if g.note.len() > 0 { let small = ui.Font.sized(12.5, ui.FACE_REGULAR); v.text("note", cut(mut v, g.note, small, room * 0.3), v.style(ui.Style { font: small, color: .Some(p.subtle) })) }
+            v.rect("line", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(p.line.with_alpha(0.7)) }) })
+        }
+    }
+}
+
+/// A number in a small capsule.
+pub fn capsule(p: Ink, mut v: ui.View<Msg>, key: str, text: str) {
+    let font = ui.Font.aligned(12.0, ui.FACE_SEMIBOLD, .Center)
+    let w = std.num.max(v.measure_text(text, font) + 16.0, 26.0)
+    v.row(key, ui.Box { w: .Fixed(w), h: .Fixed(20.0), align: .Center, justify: .Center, style: v.style(ui.Style { corners: .Capsule, bg: .Some(p.pane), border_w: 1.0, border: .Some(p.line) }) }) { mut v =>
+        v.text("text", text, v.style(ui.Style { font, color: .Some(p.muted) }))
+    }
+}
+
+/// The bar at the right: drag it, or press anywhere on it to go there.
+priv fn bar(p: Ink, seen: Seen, scroll: f32, mut v: ui.View<Msg>) {
+    let (from, to) = seen.grip(scroll)
+    let clear = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+    let grip = v.style(ui.Style { corners: .Capsule, bg: .Some(p.rim_hover) })
+    v.row("bar", ui.Box { h: .Fill }) { mut v =>
+        v.space()
+        v.stack("track", ui.Box { w: .Fixed(BAR_W), h: .Fill }) { mut v =>
+            v.rect("press", ui.Box { h: .Fill, style: clear })
+            v.on_drag({ e => match e.kind { .Start => .Some(.Grab(e.y - TOP)), .Move => .Some(.Drag(e.y - TOP)), _ => .None } })
+            v.col("face", ui.Box { h: .Fill, align: .Center }) { mut v =>
+                v.decorative()
+                v.spacer("before", .Fixed(4.0), .Fixed(from + 2.0))
+                v.rect("grip", ui.Box { w: .Fixed(6.0), h: .Fixed(std.num.max(to - from - 4.0, 8.0)), style: grip })
+            }
+        }
+    }
+}
+
+/// `10:42 PM \u{b7} 57 MB`, after the day where the group does not say it, and with the game for a clip that
+/// has a name of its own.
+priv fn meta_of(s: State, item: Item) -> str {
+    let out = "${time_name(item.saved, s.zone)} \u{b7} ${size_name(item.bytes)}"
+    let level = blur_in(item.path).1
+    if level > 0 { out = "${out} \u{b7} ${BLURS[level.to_u64()]} blur" }
+    if s.group == .Game { return "${short_day(day_of(item.saved, s.zone), day_of(s.today, s.zone))} \u{b7} ${out}" }
+    if given_name(item.path, item.source).len() > 0 { "${out} \u{b7} ${item.source}" } else { out }
+}
+
+/// One clip. True when the pointer is on it.
+priv fn card(s: State, k: u64, w: f32, size: Size, mut v: ui.View<Msg>) -> bool {
+    let p = s.ink
+    let item = s.items[k]
+    let h = w * 9.0 / 16.0
+    let r = size.corner
+    let chosen = s.selected.any({ q => q == item.path })
+    let selecting = s.selected.len() > 0
+    let starred = s.starred.contains(item.path)
+    let frame = v.style(ui.Style { radius: r, bg: .Some(p.stage), clip_children: true })
+    let under = false
+    v.col_ix(k, ui.Box { w: .Fixed(w) }) { mut v =>
+        let id = v.scope_id()
+        under = v.hover_within(id)
+        // Its corner's buttons are also there for the keyboard.
+        let corner = id.child("picture").child("mark")
+        let near = under || !s.focus.is_none() && (s.focus == id || s.focus == corner.child("tick").child("hit") || s.focus == corner.child("star").child("hit"))
+        v.on_click(if selecting { .Toggle(k) } else { .Open(k) })
+        // It rises a little under the pointer.
+        v.spacer("above", .Fill, .Fixed(if under { 0.0 } else { 2.0 }))
+        v.stack("picture", ui.Box { h: .Fixed(h) }) { mut v =>
+            shade(p, mut v, r)
+            if chosen || under { halo(p, mut v, w, h, r) }
+            v.stack("frame", ui.Box { h: .Fill, style: frame }) { mut v =>
+                for th in s.thumbs {
+                    if th.path != item.path || th.image.is_none() { continue }
+                    let (iw, ih) = contain(th.w, th.h, w, h)
+                    v.col("center", ui.Box { h: .Fill, align: .Center, justify: .Center, style: v.style(rising(0.0, ui.Style {})) }) { mut v => v.image("image", ui.Size { w: iw, h: ih }, th.image) }
+                }
+            }
+            v.rect("slide", ui.Box { h: .Fill, style: v.style(slide(p, r, chosen, under)) })
+            v.decorative()
+            if item.video && under && !selecting { v.col("play", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => v.decorative(); play_mark(p, mut v) } }
+            v.row("corner", ui.Box { h: .Fill, align: .End, gap: 6.0, style: v.style(ui.Style { pad: ui.Insets.all(8.0) }) }) { mut v =>
+                if item.video {
+                    let own = clip.own_marks(item.marks)
+                    let kills = clip.kills(item.marks)
+                    if kills > 0 { tag(p, mut v, "kills", counted(kills, "kill"), size.tag, true) }
+                    if own > 0 { tag(p, mut v, "own", counted(own, "marker"), size.tag, false) }
+                    v.space()
+                    tag(p, mut v, "length", clock(item.seconds), size.tag, false)
+                } else { v.space(); tag(p, mut v, "still", "Screenshot", size.tag, false) }
+            }
+            if near || selecting || starred {
+                v.row("mark", ui.Box { h: .Fill, align: .Start, gap: 6.0, pad: ui.Insets.all(8.0) }) { mut v =>
+                    v.space()
+                    if near || starred { star_box(p, mut v, starred, .Star(k)) }
+                    if near || selecting { tick_box(p, k, chosen, mut v) }
+                }
+            }
+        }
+        v.spacer("gap", .Fill, .Fixed(if under { 11.0 } else { 9.0 }))
+        let (big, small) = (ui.Font.sized(size.title, ui.FACE_MEDIUM), ui.Font.sized(size.meta, ui.FACE_REGULAR))
+        v.row("title", ui.Box { h: .Fixed(20.0), pad: ui.Insets.xy(2.0, 0.0) }) { mut v => v.text("text", cut(mut v, title_of(item), big, w - 6.0), v.style(ui.Style { font: big, color: .Some(p.text) })) }
+        v.row("meta", ui.Box { h: .Fixed(18.0), pad: ui.Insets.xy(2.0, 0.0) }) { mut v => v.text("text", cut(mut v, meta_of(s, item), small, w - 6.0), v.style(ui.Style { font: small, color: .Some(p.subtle) })) }
+    }
+    v.on_input({ move e => match e.kind {
+        .Wheel { dy, .. } => .Send(.Scroll(dy))
+        .Down { button, .. } => if button != .Left { .Pass } else if e.mods.shift { .Send(.SelectTo(k)) } else if e.mods.cmd || e.mods.ctrl { .Send(.Toggle(k)) } else { .Pass }
+        _ => .Pass
+    } })
+    under
+}
+
+/// What a press on a clip does.
+priv fn play_mark(p: Ink, mut v: ui.View<Msg>) {
+    v.col("disc", ui.Box { w: .Fixed(44.0), h: .Fixed(44.0), align: .Center, justify: .Center, style: v.style(ui.Style { corners: .Circle, bg: .Some(p.film.with_alpha(0.62)), border_w: 1.0, border: .Some(p.on_film.with_alpha(0.45)) }) }) { mut v =>
+        v.system_symbol("icon", "play.fill", 20.0, 16.0, ui.FACE_REGULAR, ui.IconTint.Color { color: p.on_film })
+    }
+}
+
+/// A few words on a picture's corner, on dark glass whatever the theme. Kills are written on the accent.
+pub fn tag(p: Ink, mut v: ui.View<Msg>, key: str, text: str, size: f32, bloody: bool) {
+    let glass = if bloody { ui.Style { bg: .Some(p.accent), border: .Some(p.bright.with_alpha(0.7)) } } else { ui.Style { bg: .Some(p.film), border: .Some(p.on_film.with_alpha(0.20)) } }
+    let style = v.style(ui.Style { pad: ui.Insets.xy(7.0, 2.5), radius: 7.0, border_w: 1.0, ..glass })
+    v.row(key, ui.Box { w: .Hug, style }) { mut v => v.text("text", text, v.style(ui.Style { font: ui.Font.sized(size, ui.FACE_SEMIBOLD), color: .Some(if bloody { p.on_accent } else { p.on_film }) })) }
+}
+
+/// The round box in a clip's corner that selects it.
+priv fn tick_box(p: Ink, k: u64, on: bool, mut v: ui.View<Msg>) {
+    let fill = if on { p.accent } else { p.film }
+    corner_box(p, mut v, "tick", if on { "Deselect" } else { "Select" }, fill, on, .Toggle(k)) { mut v =>
+        if on { v.system_symbol("icon", "checkmark", 14.0, 12.0, ui.FACE_REGULAR, ui.IconTint.Color { color: p.on_accent }) }
+    }
+}
+
+/// The star beside it.
+priv fn star_box(p: Ink, mut v: ui.View<Msg>, on: bool, move msg: Msg) {
+    corner_box(p, mut v, "star", if on { "Remove from favorites" } else { "Add to favorites" }, p.film, on, msg) { mut v =>
+        v.system_symbol("icon", if on { "star.fill" } else { "star" }, 15.0, 13.0, ui.FACE_REGULAR, ui.IconTint.Color { color: if on { p.star } else { p.on_film } })
+    }
+}
+
+@inline
+priv fn corner_box(p: Ink, mut v: ui.View<Msg>, key: str, label: str, fill: ui.Color, on: bool, move msg: Msg, face: |mut ui.View<Msg>| -> ()) {
+    v.stack(key, ui.Box { w: .Fixed(26.0), h: .Fixed(26.0) }) { mut v =>
+        let ring = v.style(ui.Style {
+            font: ui.Font.sized(0.0, 0u8), corners: .Circle, border_w: 1.5, border: .Some(p.on_film.with_alpha(if on { 0.95 } else { 0.55 })), hover_border: .Some(p.on_film), pressed_border: .Some(p.bright), bg: .Some(fill)
+        })
+        v.button_box("hit", label, .Fill, .Fill, ring, msg)
+        v.describe(if on { ui.SELECTED } else { 0u8 }, "")
+        v.col("face", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => v.decorative(); face(mut v) }
+    }
+}
+
+// ---- Above the clips --------------------------------------------------------------------------
+
+/// The longest name of a game on a button.
+priv const LONGEST: f32 = 150.0
+priv const MOST_CHIPS: u64 = 6
+
+/// Which games, how clips are put together, and in which order.
+priv fn tools(s: State, room: f32, mut v: ui.View<Msg>) {
+    let p = s.ink
+    let font = ui.Font.sized(12.5, ui.FACE_MEDIUM)
+    v.col("tools", ui.Box { h: .Fixed(TOOLS_H), gap: 10.0, style: v.style(rising(8.0, ui.Style { pad: ui.Insets { left: EDGE, top: 2.0, right: EDGE, bottom: 0.0 } })) }) { mut v =>
+        v.row("games", ui.Box { h: .Fixed(PICK_H), gap: 8.0, align: .Center }) { mut v =>
+            let everything = "(${s.passed})"
+            let stars = "(${s.stars})"
+            let left = room - pick_w(mut v, "All games", everything) - pick_w(mut v, "\u{2605} Favorites", stars) - 24.0
+            // As many games as there is room for, and the others behind one more button.
+            let widest = pick_w(mut v, "More games", "\u{25be}")
+            let names: Vec<str> = [cut(mut v, g.name, font, LONGEST) for g in s.games[0..std.num.min(s.games.len(), MOST_CHIPS)]]
+            let n: u64 = 0
+            let used: f32 = 0.0
+            while n < names.len() {
+                let w = pick_w(mut v, names[n], "(${s.games[n].found})") + 8.0
+                let last = n + 1 == s.games.len()
+                if used + w + if last { 0.0 } else { widest + LONGEST * 0.4 } > left { break }
+                used += w
+                n += 1
+            }
+            v.row("all", ui.Box { w: .Hug, h: .Hug }) { mut v => pick_chip(p, mut v, "All games", everything, "All games, ${counted(s.passed, "clip")}", s.game.len() == 0, .OfGame("")) }
+            for i in 0..n {
+                let g = s.games[i]
+                v.row_ix(i, ui.Box { w: .Hug, h: .Hug }) { mut v => pick_chip(p, mut v, names[i], "(${g.found})", "${g.name}, ${counted(g.found, "clip")}", s.game == g.name, .OfGame(g.name.clone())) }
+            }
+            if n < s.games.len() {
+                let picked = ""
+                for g in s.games[n..s.games.len()] { if g.name == s.game { picked = g.name.clone() } }
+                let x = EDGE + pick_w(mut v, "All games", everything) + 8.0 + used
+                let label = if picked.len() > 0 { cut(mut v, picked, font, 100.0) } else { "More games" }
+                v.row("more", ui.Box { w: .Hug, h: .Hug }) { mut v => pick_chip(p, mut v, label, "\u{25be}", "More games", picked.len() > 0, .Drop { what: .Games, x, y: HEAD + 2.0 + PICK_H + 6.0 }) }
+            }
+            v.space()
+            v.row("stars", ui.Box { w: .Hug, h: .Hug }) { mut v => pick_chip(p, mut v, "\u{2605} Favorites", stars, "Only favorites, ${counted(s.stars, "clip")}", s.only_starred, .OnlyFavorites) }
+        }
+        v.row("order", ui.Box { h: .Fixed(BUTTON_H), gap: 10.0, align: .Center }) { mut v =>
+            let labels: Vec<str> = [n.clone() for (_, n) in GROUPINGS]
+            let at: u64 = 0
+            for i in 0..GROUPINGS.len() { if GROUPINGS[i].0 == s.group { at = i } }
+            v.row("group", ui.Box { w: .Hug, h: .Hug }) { mut v => chips(p, mut v, labels, at, { i => .GroupBy(GROUPINGS[i].0) }) }
+            let taken = chips_w(mut v, labels) + 10.0
+            let sort = "Sort: ${s.sort.name()}"
+            v.row("sort", ui.Box { w: .Hug, h: .Hug }) { mut v => pick_chip(p, mut v, sort, "\u{25be}", sort, false, .Drop { what: .Sorts, x: EDGE + taken, y: HEAD + 2.0 + PICK_H + 10.0 + BUTTON_H + 4.0 }) }
+            taken += pick_w(mut v, sort, "\u{25be}") + 20.0
+            let clear = s.filtered()
+            if clear { taken += pick_w(mut v, "Clear filters", "") + 10.0 }
+            v.space()
+            v.text("summary", cut(mut v, summary(s.all, s.items, s.games.len()), ui.Font.sized(12.5, ui.FACE_REGULAR), room - taken), v.style(text_style(12.5, ui.FACE_REGULAR, p.muted)))
+            if clear { v.row("clear", ui.Box { w: .Hug, h: .Hug }) { mut v => pick_chip(p, mut v, "Clear filters", "", "Clear filters", false, .ShowAll) } }
+        }
+    }
+}
+
+/// The games or orders under their button.
+pub fn dropped(s: State, what: Pop, x: f32, y: f32, mut v: ui.View<Msg>) {
+    let p = s.ink
+    match what {
+        .Sorts => popover(p, mut v, "sorts", x, y, 170.0, SORTS.len().to_f32() * DROP_ROW + 12.0, .CloseMenu) { mut v =>
+            for (by, name) in SORTS { drop_row(p, mut v, name, "", 150.0, by == s.sort, .SortBy(by)) }
+        }
+        .Games => {
+            // All of them, so that the list does not change with the window. More than fit are scrolled to.
+            let n = std.num.min(s.games.len(), 500)
+            popover(p, mut v, "others", x, y, 260.0, std.num.min(n.to_f32() * DROP_ROW + 12.0, std.num.max(v.height() - y - 16.0, 120.0)), .CloseMenu) { mut v =>
+                v.scroll("list", ui.Box { h: .Fill }) { mut v => for i in 0..n { let g = s.games[i]; v.row_ix(i, ui.Box {}) { mut v => drop_row(p, mut v, g.name, "${g.found}", 230.0, g.name == s.game, .OfGame(g.name.clone())) } } }
+            }
+        }
+    }
+}
+
+priv const DROP_ROW: f32 = 32.0
+
+priv fn drop_row(p: Ink, mut v: ui.View<Msg>, name: str, note: str, room: f32, on: bool, move msg: Msg) {
+    let font = ui.Font.sized(13.0, ui.FACE_REGULAR)
+    v.stack(name, ui.Box { h: .Fixed(DROP_ROW) }) { mut v =>
+        v.button_box("hit", name, .Fill, .Fill, v.style(row_hit(p, 7.0)), msg)
+        v.describe(if on { ui.SELECTED } else { 0u8 }, "")
+        v.row("face", ui.Box { h: .Fill, align: .Center, gap: 8.0, pad: ui.Insets.xy(9.0, 0.0) }) { mut v =>
+            v.decorative()
+            v.stack("tick", ui.Box { w: .Fixed(16.0), h: .Fixed(16.0) }) { mut v => if on { v.system_symbol("icon", "checkmark", 16.0, 13.0, ui.FACE_REGULAR, ui.IconTint.Color { color: p.accent_line }) } }
+            v.text("name", cut(mut v, name, font, room - 70.0), v.style(ui.Style { font, color: .Some(p.text) }))
+            v.space()
+            if note.len() > 0 { v.text("note", note, v.style(ui.Style { font, color: .Some(p.subtle) })) }
+        }
+    }
+}
+
+// ---- When there are none ----------------------------------------------------------------------
+
+/// Nothing is left of the clips there are.
+priv fn nothing(s: State, mut v: ui.View<Msg>) {
+    let p = s.ink
+    let words = s.query.trim()
+    let font = ui.Font.sized(18.0, ui.FACE_SEMIBOLD)
+    let title = if words.len() > 0 { "Nothing matches \u{201c}${cut(mut v, words, font, 260.0)}\u{201d}" } else if s.only_starred && s.stars == 0 { "No favorites here yet" } else { "No clips here" }
+    let how = if words.len() > 0 { "Search by name, game, map, day, month or time, or by kills, deaths and markers." } else if s.only_starred { "Press the star on a clip to find it here." } else { "The filters above leave nothing." }
+    v.col("none", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 8.0 }) { mut v =>
+        v.system_symbol("icon", if words.len() > 0 { "magnifyingglass" } else { "star" }, 34.0, 28.0, ui.FACE_REGULAR, ui.IconTint.Color { color: p.subtle })
+        v.text("title", title, v.style(ui.Style { font, color: .Some(p.text) }))
+        v.text("how", how, v.style(text_style(13.0, ui.FACE_REGULAR, p.muted)))
+        v.spacer("gap", .Fixed(1.0), .Fixed(6.0))
+        button(p, mut v, "clear", "Show all clips", .Glass, .ShowAll)
+    }
+    v.key(.Escape, ui.Mods {}, .ShowAll)
+    v.key(ui.KeyIn.Char { ch: 'f' }, ui.Mods { cmd: true }, .Search)
+}
+
+/// There are no clips at all: how to make the first.
+priv fn empty(s: State, mut v: ui.View<Msg>) {
+    let p = s.ink
+    let small = ui.Font.sized(13.5, ui.FACE_REGULAR)
+    let off = !s.recorder.running
+    v.col("empty", ui.Box { h: .Fill, align: .Center, justify: .Center, pad: ui.Insets { left: EDGE, top: 0.0, right: EDGE, bottom: 40.0 } }) { mut v =>
+        let w = std.num.min(v.width() - EDGE * 2.0, 560.0)
+        v.col("panel", ui.Box { w: .Fixed(w), h: .Hug, align: .Center, gap: 10.0, style: v.style(rising(14.0, ui.Style { pad: ui.Insets.xy(28.0, 34.0), ..glass(p, 18.0) })) }) { mut v =>
+            v.stack("mark", ui.Box { w: .Fixed(92.0), h: .Fixed(92.0) }) { mut v => halo(p, mut v, 92.0, 92.0, 24.0); v.stack("frame", ui.Box { h: .Fill, style: v.style(ui.Style { radius: 22.0, clip_children: true }) }) { mut v => logo(mut v, 92.0) } }
+            v.spacer("gap", .Fixed(1.0), .Fixed(6.0))
+            v.text("title", if s.lost_folder { "The clips folder is not there" } else { "No clips yet" }, v.style(text_style(22.0, ui.FACE_SEMIBOLD, p.text)))
+            v.describe_heading()
+            if s.lost_folder { v.text("how", cut(mut v, s.settings.folder, small, w - 60.0), v.style(ui.Style { font: small, color: .Some(p.muted) })) }
+            else { v.text("how", how_to(s.settings), v.style(ui.Style { font: small, color: .Some(p.muted) })) }
+            v.text("then", if s.lost_folder { "Connect its drive, or pick another folder in Settings." } else if off { "Horny Clipper has to run for that. It is off now." } else { "Your clips and screenshots show up here by day and game." }, v.style(text_style(12.5, ui.FACE_REGULAR, p.subtle)))
+            v.spacer("gap2", .Fixed(1.0), .Fixed(8.0))
+            v.row("do", ui.Box { w: .Hug, gap: 10.0, align: .Center }) { mut v =>
+                if off { button(p, mut v, "start", "Start Horny Clipper", .Blood, .Start) }
+                button(p, mut v, "open", "Open settings", .Glass, .Go(.Settings))
+                if !s.lost_folder { button(p, mut v, "folder", "Open clips folder", .Glass, .OpenFolder) }
+            }
+        }
+    }
+}
+
+test "each card size shows in every window" {
+    for i in 0..170u64 {
+        let room = 700.0 + i.to_f32() * 20.0
+        assert across_of(0, room) > across_of(1, room) && across_of(1, room) > across_of(2, room) && across_of(2, room) >= 1
+    }
+    assert across_of(0, 712.0) == 4 && across_of(1, 712.0) == 3 && across_of(2, 712.0) == 2
+}
+
+test "rows end where a group does and add up" {
+    let all = lines([3, 5], 2, 100.0)
+    assert all.len() == 5
+    assert all[0].names && all[0].end == 0 && all[1].first == 0 && all[1].end == 2 && all[2].first == 2 && all[2].end == 3
+    assert all[3].names && all[3].first == 3 && all[4].end == 5
+    for i in 1..all.len() { assert all[i].top == all[i - 1].top + all[i - 1].h }
+    assert lines([], 2, 100.0).len() == 0
+    // Every clip is on one row, whatever the groups and however many fit.
+    for across in 0..6u64 {
+        let next: u64 = 0
+        for l in lines([1, 1, 4, 9], across, 100.0) { if l.names { assert l.first == next } else { assert l.first == next && l.end > l.first; next = l.end } }
+        assert next == 9
+    }
+}
+
+test "the bar's grip and the list agree" {
+    let seen = Seen { tall: 500.0, most: 1500.0 }
+    let (from, to) = seen.grip(750.0)
+    assert to - from == 125.0
+    let back = seen.scroll_at(from)
+    assert back > 749.0 && back < 751.0
+    assert seen.scroll_at(-10.0) == 0.0 && seen.scroll_at(900.0) == 1500.0
+}

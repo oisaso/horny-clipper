@@ -1,0 +1,325 @@
+/// Every colour of the window, made in one place from the six the user has. Nothing else in the library
+/// names a colour. Words keep a contrast of 4.5 to 1 with what they stand on, whichever six they are.
+namespace library
+
+@derive(Copy) pub struct Ink {
+    /// Dark words on light paper.
+    pub light: bool
+    /// Behind everything, and the same at its top, which the title bar has too.
+    pub bg: ui.Color
+    pub top: ui.Color
+    /// `top` as 0xRRGGBB, for Windows.
+    pub title: u32
+    /// Panes, sheets over the page, and what can be pressed: as it is, under the pointer, and held down.
+    pub pane: ui.Color
+    pub sheet: ui.Color
+    pub key: ui.Color
+    pub key_hover: ui.Color
+    pub key_press: ui.Color
+    /// Cut into a pane: the upper and the lower end.
+    pub groove: ui.Color
+    pub groove_low: ui.Color
+    /// The line around a pane, around what can be pressed, and the light on an upper edge.
+    pub line: ui.Color
+    pub rim: ui.Color
+    pub rim_hover: ui.Color
+    pub shine: ui.Color
+    pub text: ui.Color
+    pub muted: ui.Color
+    pub subtle: ui.Color
+    pub accent: ui.Color
+    /// The accent where it is deep, and where it is bright.
+    pub deep: ui.Color
+    pub bright: ui.Color
+    /// Words on the accent, and what the pointer does to it.
+    pub on_accent: ui.Color
+    pub accent_hover: ui.Color
+    pub accent_press: ui.Color
+    /// The accent as words or a thin line on a pane.
+    pub accent_line: ui.Color
+    /// A breath of the accent behind something.
+    pub wash: ui.Color
+    pub halo: ui.Color
+    /// How much light there is: none, soft or strong.
+    pub glow: f32
+    /// What is dangerous or went wrong, what is ready, and the user's own markers.
+    pub danger: ui.Color
+    pub ready: ui.Color
+    pub mark: ui.Color
+    /// Over the page while something is asked, and how dark shadows are.
+    pub scrim: ui.Color
+    pub shadow: f32
+    /// A bead that is held: its edge, its upper and its lower half.
+    pub bead_edge: ui.Color
+    pub bead: ui.Color
+    pub bead_low: ui.Color
+    /// Behind and over pictures, which are dark or light by themselves: always dark glass with light words.
+    pub stage: ui.Color
+    pub film: ui.Color
+    pub on_film: ui.Color
+    /// A favorite's star on such glass.
+    pub star: ui.Color
+}
+
+pub fn rgb(hex: u32, alpha: f32) -> ui.Color { ui.Color.from_rgb(hex, alpha) }
+
+/// `a` with `t` of `b` in it, as the eye sees it.
+priv fn mix(a: ui.Color, b: ui.Color, t: f32) -> ui.Color { ui.Color.mix_srgb(a, b, t) }
+
+priv fn hex_of(c: ui.Color) -> u32 { ui.linear_to_srgb_u8(c.r).to_u32() << 16 | ui.linear_to_srgb_u8(c.g).to_u32() << 8 | ui.linear_to_srgb_u8(c.b).to_u32() }
+
+/// How bright a colour is, from 0 to 1. The parts of a `Color` are linear already.
+priv fn brightness(c: ui.Color) -> f32 { c.r * 0.2126 + c.g * 0.7152 + c.b * 0.0722 }
+
+/// The contrast of two colours as WCAG has it, from 1 to 21.
+pub fn contrast(a: ui.Color, b: ui.Color) -> f32 {
+    let (x, y) = (brightness(a) + 0.05, brightness(b) + 0.05)
+    if x > y { x / y } else { y / x }
+}
+
+priv fn least(ink: ui.Color, on: [ui.Color]) -> f32 {
+    let out: f32 = 21.0
+    for c in on { out = std.num.min(out, contrast(ink, c)) }
+    out
+}
+
+/// What words need.
+pub const READABLE: f32 = 4.5
+
+/// `ink`, or as little lighter or darker as it takes to be read on all of `on`.
+priv fn readable(ink: ui.Color, on: [ui.Color], want: f32) -> ui.Color {
+    if least(ink, on) >= want { return ink }
+    let (white, black) = (rgb(0xffffff, 1.0), rgb(0x000000, 1.0))
+    let end = if least(white, on) >= least(black, on) { white } else { black }
+    for i in 1..20u32 {
+        let c = mix(ink, end, i.to_f32() * 0.05)
+        if least(c, on) >= want { return c }
+    }
+    end
+}
+
+/// White or near black, whichever is read better on `c`.
+priv fn ink_on(c: ui.Color) -> ui.Color {
+    let (white, dark) = (rgb(0xffffff, 1.0), rgb(0x0a0708, 1.0))
+    // White looks better on a colour that is not clearly light.
+    if contrast(white, c) >= READABLE || contrast(white, c) >= contrast(dark, c) { white } else { dark }
+}
+
+pub fn ink_of(a: clip.Appearance) -> Ink {
+    let (white, black) = (rgb(0xffffff, 1.0), rgb(0x000000, 1.0))
+    let bg = rgb(a.background & 0xff_ffff, 1.0)
+    let light = contrast(black, bg) > contrast(white, bg)
+    // Panes that are light on a dark page would need words that are both. They come as close as words allow.
+    let pane = rgb(a.surface & 0xff_ffff, 1.0)
+    let end = if light { black } else { white }
+    for _ in 0..12u32 { if contrast(end, pane) >= 6.0 || contrast(end, pane) >= contrast(end, bg) { break }; pane = mix(pane, bg, 0.25) }
+    let accent = rgb(a.accent & 0xff_ffff, 1.0)
+    // Without a colour in the accent, what is only pretty has none either.
+    let grey = accent.r == accent.g && accent.g == accent.b
+    let halo = rgb(a.halo & 0xff_ffff, 1.0)
+    let glow: f32 = match a.halo_strength { 0 => 0.0, 1 => 1.0, _ => 2.0 }
+    let top = mix(bg, halo, 0.073 * glow)
+    let warm = mix(pane, rgb(a.text & 0xff_ffff, 1.0), 0.5)
+    let key = if light { mix(pane, bg, 0.35) } else { mix(pane, warm, 0.10) }
+    let key_hover = if light { mix(pane, accent, 0.13) } else { mix(mix(pane, warm, 0.16), accent, 0.13) }
+    let sheet = if light { pane } else { mix(pane, warm, 0.06) }
+    let grounds = [bg, top, pane, sheet, key, key_hover]
+    let text = readable(rgb(a.text & 0xff_ffff, 1.0), grounds, READABLE)
+    let muted = readable(rgb(a.muted & 0xff_ffff, 1.0), [bg, top, pane, sheet, key], READABLE)
+    let subtle = readable(mix(muted, bg, 0.22), [bg, top, pane, sheet], READABLE)
+    let on_accent = ink_on(accent)
+    let dark_words = brightness(on_accent) < 0.5
+    // The accent stays on the side of its words: under dark ones it is never deep.
+    let deep = mix(accent, black, if dark_words { 0.14 } else { 0.42 })
+    let bright = mix(accent, white, 0.30)
+    let line = mix(pane, text, if light { 0.22 } else { 0.16 })
+    Ink {
+        light, bg, top, title: hex_of(top), pane, sheet, key, key_hover, key_press: mix(key, if light { text } else { black }, if light { 0.12 } else { 0.35 })
+        groove: if light { mix(bg, text, 0.09) } else { mix(bg, black, 0.5) }, groove_low: if light { mix(bg, text, 0.03) } else { mix(bg, pane, 0.75) }
+        line, rim: mix(pane, text, if light { 0.30 } else { 0.25 }), rim_hover: mix(mix(pane, text, 0.42), accent, 0.45), shine: if light { white } else { text }
+        text, muted, subtle, accent, deep, bright, on_accent
+        accent_hover: if brightness(accent) > 0.7 { black.with_alpha(0.12) } else if dark_words { white.with_alpha(0.12) } else { white.with_alpha(0.035) }, accent_press: black.with_alpha(if dark_words { 0.14 } else { 0.28 })
+        accent_line: readable(accent, [bg, top, pane, sheet], 3.0), wash: accent.with_alpha(if light { 0.10 } else { 0.14 }), halo, glow
+        danger: readable(rgb(if light { 0xb3261e } else { 0xff8078 }, 1.0), grounds, READABLE), ready: if grey { text } else { readable(rgb(if light { 0x1f7a3d } else { 0x62d98b }, 1.0), grounds, 3.0) }
+        mark: if grey { text } else { readable(rgb(if light { 0x9a6200 } else { 0xffc24d }, 1.0), grounds, 3.0) }
+        scrim: mix(bg, black, if light { 0.75 } else { 0.55 }).with_alpha(if light { 0.42 } else { 0.72 }), shadow: if light { 0.22 } else { 0.72 }
+        bead_edge: if light { mix(pane, text, 0.45) } else { mix(pane, text, 0.55) }, bead: white, bead_low: if light { mix(white, text, 0.10) } else { mix(white, mix(pane, text, 0.5), 0.45) }
+        stage: mix(rgb(0x050505, 1.0), halo, 0.02), film: rgb(0x0b0a0b, 0.80), on_film: rgb(0xf8f6f5, 1.0), star: if grey { rgb(0xffffff, 1.0) } else { rgb(0xffc24d, 1.0) }
+    }
+}
+
+// ---- Blood in any colour ----------------------------------------------------------------------
+
+/// How bright each point of the blood is, from 0 to 255, along the ramp that `tools/skin.py` painted it with.
+/// Its red only ever rises along that ramp.
+pub fn veins_of(pixels: [u8]) -> Vec<u8> {
+    let at: [f32; 4] = [0.0, 0.25, 0.55, 1.0]
+    let red: [f32; 4] = [92.0, 146.0, 204.0, 246.0]
+    let level: Vec<u8> = []
+    for r in 0..256u32 {
+        let x = std.num.clamp(r.to_f32(), red[0], red[3])
+        let k: u64 = if x < red[1] { 0 } else if x < red[2] { 1 } else { 2 }
+        level.push((255.0 * (at[k] + (x - red[k]) / (red[k + 1] - red[k]) * (at[k + 1] - at[k]))).round().to_u8())
+    }
+    [level[pixels[i * 4].to_u64()] for i in 0..pixels.len() / 4]
+}
+
+/// The colour of each brightness: around the accent, from deep to bright.
+priv fn ramp(p: Ink) -> Vec<u8> {
+    let (white, black) = (rgb(0xffffff, 1.0), rgb(0x000000, 1.0))
+    let dark_words = brightness(p.on_accent) < 0.5
+    let stops = if dark_words { [mix(p.accent, black, 0.22), mix(p.accent, black, 0.10), p.accent, mix(p.accent, white, 0.42)] }
+        else { [mix(p.accent, black, 0.62), mix(p.accent, black, 0.36), mix(p.accent, black, 0.06), mix(p.accent, white, 0.24)] }
+    let at: [f32; 4] = [0.0, 0.25, 0.55, 1.0]
+    let out: Vec<u8> = []
+    for i in 0..256u32 {
+        let t = i.to_f32() / 255.0
+        let k: u64 = if t < at[1] { 0 } else if t < at[2] { 1 } else { 2 }
+        let c = mix(stops[k], stops[k + 1], (t - at[k]) / (at[k + 1] - at[k]))
+        out.push(ui.linear_to_srgb_u8(c.r))
+        out.push(ui.linear_to_srgb_u8(c.g))
+        out.push(ui.linear_to_srgb_u8(c.b))
+        out.push(255)
+    }
+    out
+}
+
+/// The blood in the accent of `p`, as pixels.
+pub fn dyed(veins: [u8], p: Ink) -> Vec<u8> {
+    let ink = ramp(p)
+    let out = Vec.with_capacity<u8>(veins.len() * 4)
+    for v in veins { let i = v.to_u64() * 4; out.push(ink[i]); out.push(ink[i + 1]); out.push(ink[i + 2]); out.push(255) }
+    out
+}
+
+/// The logo, which is made white on black, in the accent of `p` on its page.
+pub fn inked(pixels: [u8], p: Ink) -> Vec<u8> {
+    let ramp: Vec<ui.Color> = [mix(p.bg, p.accent_line, i.to_f32() / 255.0) for i in 0..256u32]
+    let out = Vec.with_capacity<u8>(pixels.len())
+    for i in 0..pixels.len() / 4 {
+        let c = ramp[pixels[i * 4].to_u64()]
+        out.push(ui.linear_to_srgb_u8(c.r))
+        out.push(ui.linear_to_srgb_u8(c.g))
+        out.push(ui.linear_to_srgb_u8(c.b))
+        out.push(255)
+    }
+    out
+}
+
+// ---- Hue, saturation and brightness -----------------------------------------------------------
+
+/// A colour as the picker's three bars have it: degrees, and two percentages.
+@derive(Copy, Eq) pub struct Hsv { pub h: f32, pub s: f32, pub v: f32 }
+
+/// The hue of a grey, which has none, is `keep`: the bar stays where it was.
+pub fn hsv_of(hex: u32, keep: f32) -> Hsv {
+    let (r, g, b) = ((hex >> 16 & 255).to_f32(), (hex >> 8 & 255).to_f32(), (hex & 255).to_f32())
+    let most = std.num.max(r, std.num.max(g, b))
+    let d = most - std.num.min(r, std.num.min(g, b))
+    if most <= 0.0 { return Hsv { h: keep, s: 0.0, v: 0.0 } }
+    let h = if d <= 0.0 { keep } else if most == r { (g - b) / d * 60.0 } else if most == g { 120.0 + (b - r) / d * 60.0 } else { 240.0 + (r - g) / d * 60.0 }
+    Hsv { h: if h < 0.0 { h + 360.0 } else { h }, s: d / most * 100.0, v: most / 2.55 }
+}
+
+pub fn Hsv.hex(c: Hsv) -> u32 {
+    let h = std.num.clamp(c.h, 0.0, 360.0) / 60.0
+    let (s, v) = (std.num.clamp(c.s, 0.0, 100.0) / 100.0, std.num.clamp(c.v, 0.0, 100.0) * 2.55)
+    let k = std.num.min(h.to_u32(), 5)
+    let f = h - k.to_f32()
+    let (p, q, t) = (v * (1.0 - s), v * (1.0 - s * f), v * (1.0 - s * (1.0 - f)))
+    let (r, g, b) = match k { 0 => (v, t, p), 1 => (q, v, p), 2 => (p, v, t), 3 => (p, q, v), 4 => (t, p, v), _ => (v, p, q) }
+    r.round().to_u32() << 16 | g.round().to_u32() << 8 | b.round().to_u32()
+}
+
+priv fn look_of(theme: u32) -> clip.Appearance { let a = clip.Appearance {}; a.use_theme(theme); a }
+
+/// Looks nobody should pick, and some that people do.
+priv fn odd_looks() -> Vec<clip.Appearance> {
+    let out: Vec<clip.Appearance> = []
+    let c = clip.colours_of(0)
+    for d in [
+        clip.Colours { background: 0xffffff, ..c }, clip.Colours { surface: 0xffffff, ..c }, clip.Colours { text: 0x0b0708, ..c }, clip.Colours { text: 0x000000, muted: 0x000000, ..c }
+        clip.Colours { background: 0x808080, surface: 0x808080, text: 0x808080, muted: 0x808080, accent: 0x808080, halo: 0x808080 }
+        clip.Colours { background: 0x767676, surface: 0x767676, ..c }, clip.Colours { background: 0x000000, surface: 0x000000, text: 0x000000, muted: 0x000000, accent: 0x000000, halo: 0x000000 }
+        clip.Colours { background: 0xffffff, surface: 0x000000, ..c }, clip.Colours { accent: 0xffff00, halo: 0x00ffff, ..c }, clip.Colours { accent: 0x00ff88, background: 0x101418, surface: 0x1c2430, ..c }
+    ] { let a = clip.Appearance {}; a.use_colours(d); out.push(a) }
+    out
+}
+
+test "words can be read in every theme and in colours nobody should pick" {
+    let all = odd_looks()
+    for t in 0..8u32 { all.push(look_of(t)) }
+    for a in all {
+        for strength in 0..3u32 {
+            let b = a
+            b.halo_strength = strength
+            let p = ink_of(b)
+            for on in [p.bg, p.top, p.pane, p.sheet, p.key] {
+                assert contrast(p.text, on) >= READABLE
+                assert contrast(p.muted, on) >= READABLE
+                assert contrast(p.danger, on) >= 4.0
+            }
+            for on in [p.bg, p.top, p.pane, p.sheet] { assert contrast(p.subtle, on) >= READABLE && contrast(p.accent_line, on) >= 2.9 }
+            assert contrast(p.on_accent, p.accent) >= READABLE
+            assert contrast(p.on_film, p.film) >= 10.0
+        }
+    }
+}
+
+test "themes keep the colours they are named for" {
+    for t in 0..8u32 {
+        let c = clip.colours_of(t)
+        let p = ink_of(look_of(t))
+        assert hex_of(p.bg) == c.background && hex_of(p.pane) == c.surface && hex_of(p.text) == c.text && hex_of(p.muted) == c.muted && hex_of(p.accent) == c.accent
+        assert p.light == (t == 7)
+        // The title bar follows the page.
+        assert (brightness(rgb(p.title, 1.0)) > 0.5) == p.light
+    }
+}
+
+test "without light there is none" {
+    let a = look_of(0)
+    a.halo_strength = 0
+    let p = ink_of(a)
+    assert p.glow == 0.0 && p.title == a.background
+    a.halo_strength = 1
+    let soft = ink_of(a)
+    a.halo_strength = 2
+    assert soft.glow > 0.0 && ink_of(a).glow > soft.glow && ink_of(a).title != soft.title && soft.title != p.title
+}
+
+test "blood takes the colour of the accent" {
+    let red = [92u8, 4, 14, 255, 204, 24, 36, 255, 246, 76, 74, 255]
+    let veins = veins_of(red)
+    assert veins[0] == 0 && veins[1] == 140 && veins[2] == 255
+    for t in 1..7u32 {
+        let p = ink_of(look_of(t))
+        let out = dyed(veins, p)
+        assert out.len() == 12
+        // Near the accent in the middle, and never darker than its words allow.
+        for i in 0..3u64 { assert contrast(p.on_accent, rgb(out[i * 4].to_u32() << 16 | out[i * 4 + 1].to_u32() << 8 | out[i * 4 + 2].to_u32(), 1.0)) > 2.8 }
+    }
+}
+
+test "the logo takes the colours of the theme" {
+    let px = [255u8, 255, 255, 255, 0, 0, 0, 255]
+    assert inked(px, ink_of(clip.Appearance {})) == px.to_vec()
+    for t in 0..8u32 {
+        let c = clip.colours_of(t)
+        let out = inked(px, ink_of(look_of(t)))
+        assert hex_of(rgb(out[4].to_u32() << 16 | out[5].to_u32() << 8 | out[6].to_u32(), 1.0)) == c.background
+        assert out[0].to_u32() << 16 | out[1].to_u32() << 8 | out[2].to_u32() == c.accent
+    }
+}
+
+test "black and white is only that" {
+    let p = ink_of(clip.Appearance {})
+    for c in [p.bg, p.top, p.pane, p.sheet, p.key, p.key_hover, p.line, p.rim, p.text, p.muted, p.subtle, p.accent, p.ready, p.mark, p.star] { assert c.r == c.g && c.g == c.b }
+    assert p.glow == 0.0 && p.title == 0
+}
+
+test "the picker's bars and the colour agree" {
+    for t in 0..8u32 { for s in clip.SLOTS { let c = clip.colours_of(t).at(s); assert hsv_of(c, 0.0).hex() == c } }
+    assert hsv_of(0x808080, 210.0).h == 210.0 && hsv_of(0x000000, 33.0) == Hsv { h: 33.0, s: 0.0, v: 0.0 }
+    assert Hsv { h: 360.0, s: 100.0, v: 100.0 }.hex() == 0xff0000 && Hsv { h: 900.0, s: -3.0, v: 900.0 }.hex() == 0xffffff
+}

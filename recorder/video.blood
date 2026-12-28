@@ -1,0 +1,256 @@
+/// The video task: picks what to record, draws each new picture at the encoder's size on the
+/// graphics card, and keeps the encoded frames in the ring.
+namespace recorder
+
+/// How often to look at which window is in use.
+priv const LOOK: i64 = clip.SECOND / 4
+/// A picture that has not changed is repeated this often, so clips can start anywhere.
+priv const REPEAT: i64 = clip.SECOND / 2
+
+pub fn video_task(s: Shared) needs { win.Os, std.Unsafe } {
+    let _ = win.Api.co_initialize(0, 0)
+    let _ = win.Api.mf_startup(win.MF_VERSION, 1)
+    // Before everything else, so a busy game does not make the recording stutter.
+    let _ = win.Api.thread_priority(win.Api.current_thread(), 15)
+    while !quitting(s) {
+        let why = try { record(s)?; "" } catch { win.Error { what, hr } => win.Error { what, hr }.text() }
+        if why.len() > 0 {
+            s.page.set_text(.Error, "Could not ${why}")
+            s.page.set(.State, win.STATE_FAILED)
+            rest(s, 3000)
+        }
+    }
+}
+
+/// With motion blur the video is this far behind, so the next picture is there to blur towards. The
+/// times in the video are right all the same.
+priv const BEHIND: i64 = clip.SECOND / 25
+/// How often to fetch pictures meanwhile, so none is lost, and at most how many a second to ask for.
+/// More would not be seen: what is between them is filled in.
+priv const FETCH: i64 = clip.SECOND / 125
+priv const CAPTURED: u32 = 57
+
+/// A source and the scaler that fits it.
+priv struct Input { source: win.Source, scaler: Option<win.Scaler> = .None, targets: Vec<u64> = [], opened: i64, pictures: u64 = 0 }
+
+priv fn Input.drop_scaler(mut i: Input) needs { win.Os, std.Unsafe } {
+    for t in i.targets { win.release(t) }
+    i.targets.clear()
+    if i.scaler is .Some(sc) { sc.close() }
+    i.scaler = .None
+}
+
+priv fn Input.close(mut i: Input) needs { win.Os, std.Unsafe } {
+    i.drop_scaler()
+    i.source.close()
+}
+
+/// Records with the current settings until they change, it is time to quit, or something fails.
+priv fn record(s: Shared) needs { win.Os, std.Unsafe } fails { win.Error } {
+    let (settings, version) = s.control.with { mut c => (c.settings.clone(), c.version) }
+    let gpu = win.Gpu.open()?
+    defer gpu.close()
+    s.control.with { mut c => c.gpu = .Some(gpu) }
+    defer s.control.with { mut c => c.gpu = .None }
+    let screen = win.monitor_rect(win.primary_monitor())
+    let (screen_w, screen_h) = ((screen[2] - screen[0]).to_u32(), (screen[3] - screen[1]).to_u32())
+    let plan = settings.video(screen_w, screen_h)
+    let (w, h) = (plan.width, plan.height)
+    let start = win.now()
+    let first = try { Result<win.Encoder, win.Error>.Ok(win.Encoder.open(gpu, w, h, plan.fps, plan.mbps, plan.codec, start)?) } catch { win.Error { what, hr } => .Err(win.Error { what, hr }) }
+    // A card that cannot do HEVC or AV1, as settings from another computer may ask, records H.264.
+    let encoder = match move first {
+        .Ok(e) => e
+        .Err(e) => {
+            if plan.codec == .H264 { fail e }
+            let plain = settings.clone()
+            plain.set_codec(.H264)
+            win.Encoder.open(gpu, w, h, plan.fps, plain.video(screen_w, screen_h).mbps, .H264, start)?
+        }
+    }
+    defer encoder.close()
+    let codec = encoder.codec
+    let step: i64 = clip.SECOND / plan.fps.to_i64()
+    let open_for = step * settings.shutter() / 100
+    // A card that cannot do it records without.
+    let blur: Option<win.Blur> = if open_for == 0 { .None } else { try { .Some(win.Blur.open(gpu, w, h, plan.fps, encoder.surfaces())?) } catch { win.Error { .. } => .None } }
+    let blurs = blur.is_some()
+    let behind: i64 = if blurs { BEHIND } else { 0 }
+    s.ring.with { mut r => r.reset(clip.Format { width: w, height: h, codec, blur: if blurs { settings.blur } else { 0 } }, settings.seconds.to_i64() * clip.SECOND) }
+    s.page.set(.Width, w.to_u64())
+    s.page.set(.Height, h.to_u64())
+
+    let timer = win.Api.create_timer(0, 0, 2, 0x1f_0003)
+    defer { let _ = win.Api.close(timer) }
+    let chooser = Chooser { display: win.primary_monitor() }
+    let input: Option<Input> = .None
+    let current: Option<win.Target> = .None
+    // A game whose window gives no pictures (old exclusive full screen) is recorded by display.
+    let blank: u64 = 0
+    // A game whose display cannot be copied while it fills it is recorded by window.
+    let flat: u64 = 0
+    let looked: i64 = 0
+    let seen = win.Seen { hwnd: 0, monitor: 0 }
+    let examined: i64 = 0
+    let drawn = false
+    let last: Option<u64> = .None
+    let sent: i64 = 0
+    let tick: i64 = 0
+    let frames: u64 = 0
+    let done: Vec<win.Packet> = []
+
+    let result = try {
+        loop {
+            let now = win.now()
+            let due = start + tick * step
+            if blurs {
+                if std.mem.take(mut input) is .Some(open) {
+                    let i = move open
+                    let trouble = fetch(mut i, mut blur, now - behind - open_for - step, chooser.game.is_some())
+                    if trouble && gpu.lost() { i.close(); fail win.Error { what: "keep using the graphics card, which was reset", hr: 0x887a_0005u32 } }
+                    input = .Some(move i)
+                }
+                if due - now > FETCH {
+                    let wait: i64 = -FETCH
+                    let _ = win.Api.set_timer(timer, mut wait, 0, 0, 0, 0)
+                    let _ = win.Api.wait(timer, 100)
+                    continue
+                }
+            }
+            if due > now {
+                let wait: i64 = now - due
+                let _ = win.Api.set_timer(timer, mut wait, 0, 0, 0, 0)
+                let _ = win.Api.wait(timer, 100)
+            } else if now - due > 4 * step { tick = (now - start) / step }
+            let at = start + tick * step
+            tick += 1
+
+            if at - looked >= LOOK {
+                looked = at
+                let (again, stop) = s.control.with { mut c => (c.version != version, c.quit) }
+                if again || stop { break }
+                let front = win.Api.foreground_window()
+                // Windows change size and title, so look again now and then even at the same one.
+                if front != 0 && (front != seen.hwnd || at - examined > 2 * clip.SECOND) { seen = win.look_at(front); examined = at }
+                let there = if chooser.game is .Some(g) { win.Api.is_window(g.hwnd) != 0 && win.Api.is_iconic(g.hwnd) == 0 } else { false }
+                let fixed = if settings.display == 0 { 0 } else { win.monitor_number(gpu, settings.display) }
+                if front != 0 { chooser.update(at, seen, there, fixed) }
+                let want = chooser.target()
+                if chooser.game is .Some(g) {
+                    if g.hwnd == blank { want = .Display(g.monitor) } else if seen.alone && front == g.hwnd && g.hwnd != flat { want = .Screen { hwnd: g.hwnd, monitor: g.monitor } }
+                }
+                let ended = false
+                if input is .Some(i) {
+                    ended = i.source.ended
+                    if ended && i.pictures == 0 { if want is .Screen { hwnd, .. } { flat = hwnd; want = .Window(hwnd) } }
+                }
+                if current != .Some(want) || input.is_none() || ended {
+                    if std.mem.take(mut input) is .Some(old) { old.close() }
+                    current = .Some(want)
+                    if std.mem.take(mut blur) is .Some(open) { let b = move open; b.forget(); blur = .Some(move b) }
+                    let name = if chooser.game is .Some(g) { g.name.clone() } else { "Desktop" }
+                    s.page.set_text(.Source, name)
+                    s.page.set(.Game, if chooser.game.is_some() { 1 } else { 0 })
+                    let pid: u32 = 0
+                    if chooser.game is .Some(g) { let _ = win.Api.window_process(g.hwnd, mut pid) }
+                    s.control.with { mut c => c.target = if want is .Screen { hwnd, .. } { .Window(hwnd) } else { want }; c.source = name.clone(); c.game = pid }
+                    // A window can vanish between being seen and being captured: try again soon.
+                    input = try { .Some(Input { source: win.Source.open(gpu, want, if blurs { CAPTURED } else { plan.fps }, true)?, opened: at }) } catch { win.Error { .. } => .None }
+                    if want is .Screen { hwnd, .. } { if input.is_none() { flat = hwnd } }
+                }
+                let _ = s.ring.try_with { mut r => s.page.set(.Seconds, r.seconds()); s.page.set(.Bytes, r.video.bytes() + r.audio.bytes()) }
+                s.page.set(.Frames, frames)
+            }
+
+            if std.mem.take(mut input) is .Some(open) {
+                let i = move open
+                let picture = if blurs { Option<win.Frame>.None } else { i.source.latest() }
+                // A game at the recording's own rate is never quite in step with it. Waiting a
+                // moment for a late picture keeps it from being skipped or doubled.
+                let patience: u32 = 0
+                while !blurs && picture.is_none() && at - sent < 3 * step && patience < 4 && win.now() < at + step / 2 {
+                    win.Api.sleep(2)
+                    patience += 1
+                    picture = i.source.latest()
+                }
+                if picture is .Some(f) {
+                    i.pictures += 1
+                    let fits = if i.scaler is .Some(sc) { sc.in_w == f.w && sc.in_h == f.h } else { false }
+                    let trouble = try {
+                        if !fits {
+                            i.drop_scaler()
+                            let sc = win.Scaler.open(gpu, f.w, f.h, w, h, plan.fps, true)?
+                            for t in encoder.surfaces() { i.targets.push(sc.target(t)?) }
+                            i.scaler = .Some(sc)
+                        }
+                        if i.scaler is .Some(sc) { sc.draw(f.texture, i.targets[encoder.next()])?; drawn = true }
+                        false
+                    } catch { win.Error { .. } => true }
+                    f.close()
+                    if trouble && gpu.lost() { i.close(); fail win.Error { what: "keep using the graphics card, which was reset", hr: 0x887a_0005u32 } }
+                } else if i.pictures == 0 && at - i.opened > 2 * clip.SECOND {
+                    if current is .Some(.Window(hwnd)) { blank = hwnd; current = .None }
+                    if current is .Some(.Screen { hwnd, .. }) { flat = hwnd; current = .None }
+                }
+                input = .Some(move i)
+            }
+
+            // What the picture shows ended `behind` ago. Only games are blurred: on the desktop it smears words
+            // and leaves the pointer in many places.
+            let shown = at - behind
+            if std.mem.take(mut blur) is .Some(open) {
+                let b = move open
+                let trouble = try { if shown > start && b.draw(shown - (if chooser.game.is_some() { open_for } else { 0 }), shown, step, encoder.next())? { drawn = true }; false } catch { win.Error { .. } => true }
+                blur = .Some(move b)
+                if trouble && gpu.lost() { fail win.Error { what: "keep using the graphics card, which was reset", hr: 0x887a_0005u32 } }
+            }
+
+            // Before sending: this is also where the encoder says it can take another picture.
+            for p in move encoder.poll()? { done.push(move p) }
+            if done.len() > 0 { keep(s, codec, mut done) }
+            if encoder.ready() {
+                let pick: Option<u64> = if drawn { .Some(encoder.next()) } else if shown - sent >= REPEAT { last } else { .None }
+                if pick is .Some(ix) {
+                    encoder.send(ix, shown, step)?
+                    frames += 1
+                    last = .Some(ix)
+                    sent = shown
+                    drawn = false
+                }
+            }
+        }
+        Option<win.Error>.None
+    } catch { win.Error { what, hr } => .Some(win.Error { what, hr }) }
+    if move input is .Some(open) { open.close() }
+    if move blur is .Some(open) { let b = move open; b.close() }
+    if move result is .Some(e) { fail e }
+}
+
+/// Gives the blur every picture that came since the last time, with how things moved for a game. True when one failed.
+priv fn fetch(mut i: Input, mut blur: Option<win.Blur>, needed: i64, moves: bool) -> bool needs { win.Os, std.Unsafe } {
+    let failed = false
+    if std.mem.take(mut blur) is .Some(open) {
+        let b = move open
+        while i.source.next() is .Some(f) {
+            i.pictures += 1
+            if try { b.add(f, f.at(), needed, moves)?; false } catch { win.Error { .. } => true } { failed = true }
+            f.close()
+        }
+        blur = .Some(move b)
+    }
+    failed
+}
+
+/// Puts encoded frames in the ring. While a clip is being copied out of it they wait in `done`:
+/// a moment's wait here would cost the recording a picture.
+priv fn keep(s: Shared, codec: clip.Codec, mut done: Vec<win.Packet>) needs { win.Os, std.Unsafe } {
+    let _ = s.ring.try_with { mut r =>
+        for p in done {
+            let bytes: Vec<u8> = Vec.with_capacity(p.bytes.len())
+            clip.append_frame(p.bytes, codec, mut bytes, mut r.format.params)
+            if bytes.len() > 0 { r.push_video(p.at, p.key, bytes) }
+        }
+        done.clear()
+    }
+    if s.page.get(.State) != win.STATE_RECORDING { s.page.set(.State, win.STATE_RECORDING) }
+}

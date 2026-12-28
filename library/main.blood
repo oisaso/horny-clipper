@@ -1,0 +1,168 @@
+/// `HornyClipperLibrary.exe`: the window with your clips and the settings.
+namespace library
+
+priv const TITLE: str = "Horny Clipper"
+/// The window. Windows' own buttons on it are light or dark as the theme is.
+priv fn spec(s: State) -> ui.app.WindowSpec {
+    ui.app.WindowSpec {
+        kind: .Standard { initial_size: ui.app.Size { w: 1120.0, h: 760.0 }, min: .Some(ui.app.Size { w: 760.0, h: 540.0 }) }
+        theme: if s.ink.light { .Light } else { .Dark }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.Unsafe } { provide { win.Api, win.Call, win.Notify, Wheel, std.sys.Host, std.tasks.PoolTasks, ui.WindowHost } {
+        let args = std.os.args()
+        // Something was saved: a notice in the corner, not the window.
+        if args.len() > 1 && args[0] == "--tell" {
+            return if clip.News.read(args[1]) is .Some(n) { tell(n) } else { 1 }
+        }
+        // One window. The mutex lasts until the process ends.
+        let _ = win.Api.create_mutex(0, 1, win.wide("Local\\HornyClipperLibrary").view_of())
+        let update = args.len() > 0 && args[0] == "--update"
+        // A game was closed: the window comes up over what is there.
+        let raise = args.len() > 0 && args[0] == "--raise"
+        // The notice of something saved was clicked: the window comes up showing it.
+        let open = if args.len() > 1 && args[0] == "--open" { args[1].clone() } else { "" }
+        if win.Api.last_error() == 183 {
+            let hwnd = win.window_titled("BloodUiWindowClass", TITLE)
+            if update { let _ = win.Api.set_prop(hwnd, win.wide(UPDATE).view_of(), 1) }
+            if raise { let _ = win.Api.set_prop(hwnd, win.wide(RAISED).view_of(), 1) }
+            if open.len() > 0 { ask_to_open(hwnd, open) }
+            if win.Api.is_iconic(hwnd) != 0 { let _ = win.Api.show_window(hwnd, 9) }
+            let _ = win.Api.set_foreground(hwnd)
+            if raise || open.len() > 0 { win.raise(hwnd) }
+            return 0
+        }
+        run(update, raise, open)
+    } }
+}
+
+priv fn run(update: bool, raise: bool, open: str) -> u8 needs { win.Os, Wheel, win.Notify, std.Unsafe, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, ui.WindowHost } {
+    let d = Desk { inbox: std.sync.Mutex.new(Inbox {}), wake: win.Api.create_event(0, 0, 0, 0), look: win.Api.create_event(0, 0, 0, 0), send: win.Api.create_event(0, 0, 0, 0), smear: win.Api.create_event(0, 0, 0, 0) }
+    let code: u8 = 0
+    // PAINTERS and four.
+    scope(max_concurrency = 6) {
+        let worker = fork { work(d) }
+        let sender = fork { send(d) }
+        let smearer = fork { smear(d) }
+        let painters = [fork { paint(d) } for _ in 0..PAINTERS]
+        code = window(d, update, raise, open)
+        d.quit()
+        // A file that is being written is finished, or left out when it can be. What else is under way leaves nothing
+        // behind, and Windows, a busy graphics card or a server may take long over it: nobody waits for that, or could
+        // not open the window again meanwhile.
+        while d.inbox.with({ mut i => i.writing || i.blurring }) { win.Api.sleep(10) }
+        win.Api.exit_process(code.to_u32())
+        worker.join_ok()
+        smearer.join_ok()
+        sender.join_ok()
+        for p in move painters { p.join_ok() }
+    }
+    let Desk { inbox, .. } = move d
+    let _ = inbox.into_inner()
+    code
+}
+
+/// Shows the window until it is closed.
+priv fn window(d: Desk, update: bool, raise: bool, open: str) -> u8 needs { win.Os, Wheel, win.Notify, std.Unsafe, std.sys.Fs, std.sys.Clock, ui.WindowHost } {
+    // The folder picker and the shell want a single-threaded apartment.
+    let _ = win.Api.co_initialize(0, 2)
+    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer r.close()
+    let now = std.sys.Clock.wall()
+    let kept = win.load_settings()
+    let looks = kept.appearance
+    let s = State {
+        host: 0, settings: move kept, looks, ink: ink_of(looks), dyes: Dyes.read(), cuts: load_cuts(), version: win.installed(), mine: my_build(), today: now.ns
+        displays: win.Api.system_metric(80).to_u32()
+        screen_w: win.Api.system_metric(0).to_u32(), screen_h: win.Api.system_metric(1).to_u32()
+        zone: try { std.sys.Clock.zone_offset(now)? } catch { std.sys.IoError { .. } => 0 }
+    }
+    d.add(.Scan { folder: s.folder() })
+    s.waiting = 1
+    s.now = win.now()
+    s.began = s.now
+    // Before what takes longer.
+    s.hang(d)
+    d.add(.Codecs)
+    if s.tries_builds() { s.look_for_builds(d) }
+    if update { s.update_now(d) } else { d.add(.Check { asked: false }) }
+    // Before the window is first drawn, so that it does not change once it is there.
+    if open.len() > 0 { s.open_file(d, open); s.from_news() }
+    if raise { s.raised() }
+    // Windows' own icons, for those the toolkit does not have.
+    r.font(ICONS, "Segoe MDL2 Assets")
+    let seen = Seen {}
+    while !s.quitting {
+        r.set_idle_wait_ms(s.patience())
+        let on = r.next(mut s, { s, mut sh => sh.window_with(ui.app.MAIN, TITLE, spec(s)) }, { _, s, mut v => seen = draw(s, mut v) }, { mut s, move msg, mut cmds =>
+            // Here, so that the field is there when the window is drawn for the focus.
+            if msg is .Search { cmds.focus(search_field()) }
+            // Back to the colour that the picker was opened from.
+            if msg is .PickDone || msg is .PickCancel { if !s.seen.well.is_none() { cmds.focus(s.seen.well) } }
+            if msg is .Rename { let here = s.open.is_some(); s.start_naming(here); cmds.focus(if here { title_field() } else { name_field() }) }
+            s.messages.push(msg)
+        })
+        if !on { break }
+        if s.host == 0 {
+            s.host = r.window_handle(ui.app.MAIN)
+            let hwnd = win.window_titled("BloodUiWindowClass", TITLE)
+            win.set_window_icon(hwnd)
+            s.dirty = true
+            s.window = hwnd
+            watch_mouse(hwnd)
+            if raise || open.len() > 0 { win.raise(hwnd) }
+        }
+        s.seen = seen
+        // Midnight passes also while the window is open.
+        let wall = std.sys.Clock.wall()
+        if wall.ns - s.today > 1_000_000_000 || wall.ns < s.today { s.new_day(wall.ns, s.zone) }
+        // The list's keys would take those the search needs.
+        s.focus_on(focused(mut r))
+        take_wheel(s.window, s.glides_here())
+        let turned = wheel_turned(s.window)
+        if turned != 0.0 { if s.page == .Clips { s.messages.push(.Scroll(turned)) } else { roll(mut r, turned) } }
+        for m in std.mem.take(mut s.messages) { s.on(d, m); s.dirty = true }
+        if right_click(s.window) is .Some(at) { s.open_menu(seen.pointed, at.0, at.1) }
+        s.tick(d)
+        if s.dirty { r.invalidate(ui.app.MAIN); s.dirty = false }
+    }
+    s.settle_now()
+    s.close_clip()
+    0
+}
+
+/// Glides the settings `by` points further than where they are going.
+priv fn roll(mut r: ui.app.Runner<ui.app.Main, Msg>, by: f32) needs { ui.WindowHost } {
+    let .Some(ix) = r.find_slot(ui.app.MAIN) else { return }
+    if move r.take_slot(ix) is .Some(taken) {
+        let slot = move taken
+        let id = settings_page()
+        if slot.session.scene.rect_of(id) is .Some(at) {
+            if slot.session.scene.scroll_range(at.x + at.w / 2.0, at.y + at.h / 2.0) is .Some(range) {
+                let now = ui.WindowHost.now_ns()
+                let to = std.num.clamp(slot.session.scene.scroll_of(id) + by, 0.0, range.most)
+                let from = slot.session.scene.eph.scroll_at(id, now)
+                // A page that was never scrolled has no place in the list yet.
+                if from.x == 0.0 && to > 0.0 { let _ = slot.session.scene.eph.scroll_by(id, 0.01, range.most, now) }
+                for i in 0..slot.session.scene.eph.scroll.len() {
+                    if slot.session.scene.eph.scroll[i].id == id { slot.session.scene.eph.scroll[i].y = ui.engine.Sprung.from(.Some(EASE.enter), from, to, now, 0.25) }
+                }
+            }
+        }
+        r.restore_slot(ix, move slot)
+    }
+    r.invalidate(ui.app.MAIN)
+}
+
+/// What has the keyboard.
+priv fn focused(mut r: ui.app.Runner<ui.app.Main, Msg>) -> ui.Id {
+    let .Some(ix) = r.find_slot(ui.app.MAIN) else { return ui.Id.none() }
+    let id = ui.Id.none()
+    if move r.take_slot(ix) is .Some(slot) {
+        id = slot.session.scene.focused()
+        r.restore_slot(ix, move slot)
+    }
+    id
+}

@@ -1,0 +1,240 @@
+/// The part of the settings about how the library looks: a small picture of it, the themes, the six
+/// colours with their picker, how large clips are and how much light there is.
+namespace library
+
+priv const INSET: f32 = 16.0
+priv const THEME_H: f32 = 62.0
+
+/// `w` is how wide it is. Returns where the picker's field is, and the colour it was opened from.
+pub fn appearance(s: State, w: f32, mut v: ui.View<Msg>) -> (ui.Id, ui.Id, Tip) {
+    let p = s.ink
+    let a = s.looks
+    let kept = s.settings.appearance
+    let plain = (kept == clip.Appearance {}) && s.picking.is_none() && s.settings.picture.len() == 0
+    let room = w - INSET * 2.0
+    let field = ui.Id.none()
+    let well = ui.Id.none()
+    let tip = Tip.Nothing
+    v.col("preview", ui.Box { pad: ui.Insets { left: INSET, top: 10.0, right: INSET, bottom: 6.0 } }) { mut v => preview(s, room, mut v) }
+    v.col("themes", ui.Box { gap: 8.0, pad: ui.Insets.xy(INSET, 8.0) }) { mut v =>
+        let tile = (room - 24.0) / 4.0
+        for line in 0..2u64 {
+            v.row_ix(line, ui.Box { h: .Fixed(THEME_H), gap: 8.0 }) { mut v => for i in 0..4u64 { let t = SHOWN[line * 4 + i]; tip = tip.or(resting(mut v, clip.THEMES[t.to_u64()], tile, .Theme) { mut v => theme_tile(p, t, a.theme == t, tile, mut v) }) } }
+        }
+    }
+    v.row("words", ui.Box { h: .Fixed(30.0), align: .Center, pad: ui.Insets.xy(INSET, 0.0) }) { mut v =>
+        v.text("title", "Colors", v.style(text_style(13.5, ui.FACE_REGULAR, p.text)))
+        v.space()
+        v.text("of", if a.custom { "Custom" } else { clip.THEMES[std.num.min(a.theme, 7).to_u64()].clone() }, v.style(text_style(12.5, ui.FACE_REGULAR, p.subtle)))
+    }
+    v.col("wells", ui.Box { gap: 8.0, pad: ui.Insets { left: INSET, top: 2.0, right: INSET, bottom: 8.0 } }) { mut v =>
+        let open = if s.picking is .Some(k) { Option<clip.Slot>.Some(k.slot) } else { Option<clip.Slot>.None }
+        for line in 0..2u64 {
+            v.row_ix(line, ui.Box { h: .Fixed(40.0), gap: 8.0 }) { mut v =>
+                for i in 0..3u64 {
+                    let slot = clip.SLOTS[line * 3 + i]
+                    let wide = (room - 16.0) / 3.0
+                    let id = ui.Id.none()
+                    tip = tip.or(resting(mut v, slot_name(slot), wide, .Colour(slot)) { mut v => id = colour_well(p, slot, a.colours().at(slot), open == .Some(slot), wide, mut v) })
+                    if open == .Some(slot) { well = id }
+                }
+            }
+        }
+    }
+    if s.picking is .Some(k) { field = picker(s, k, room, mut v) }
+    tip = tip.or(told(mut v, "cards", 44.0, .Cards) { mut v => v.row("row", ui.Box { align: .Center, h: .Fill, pad: ui.Insets.xy(INSET, 0.0) }) { mut v =>
+        v.text("title", "Cards", v.style(text_style(13.5, ui.FACE_REGULAR, p.text)))
+        v.space()
+        chips(p, mut v, ["Compact", "Cozy", "Large"], kept.card_size.to_u64(), { i => .Set(.Cards(i.to_u32())) })
+    } })
+    tip = tip.or(told(mut v, "halo", 44.0, .Style) { mut v => v.row("row", ui.Box { align: .Center, h: .Fill, pad: ui.Insets.xy(INSET, 0.0) }) { mut v =>
+        v.text("title", "Style", v.style(text_style(13.5, ui.FACE_REGULAR, p.text)))
+        v.space()
+        chips(p, mut v, ["Clean", "Soft glow", "Strong glow"], kept.halo_strength.to_u64(), { i => .Set(.Halo(i.to_u32())) })
+    } })
+    let own = s.settings.picture
+    let small = ui.Font.sized(12.5, ui.FACE_REGULAR)
+    tip = tip.or(told(mut v, "picture", 44.0, .Picture) { mut v => v.row("row", ui.Box { align: .Center, h: .Fill, gap: 8.0, pad: ui.Insets.xy(INSET, 0.0) }) { mut v =>
+        v.text("title", "Background picture", v.style(text_style(13.5, ui.FACE_REGULAR, p.text)))
+        v.space()
+        if own.len() > 0 {
+            v.text("name", cut(mut v, own, small, room - 330.0), v.style(ui.Style { font: small, color: .Some(p.subtle) }))
+            button(p, mut v, "none", "Remove", .Glass, .NoPicture)
+        }
+        button(p, mut v, "pick", if own.len() > 0 { "Change" } else { "Choose a picture" }, .Glass, .PickPicture)
+    } })
+    if own.len() > 0 {
+        let shown = s.settings.picture_shown
+        tip = tip.or(told(mut v, "shown", 40.0, .PictureShown) { mut v => v.row("row", ui.Box { align: .Center, h: .Fill, gap: 10.0, pad: ui.Insets.xy(INSET, 0.0) }) { mut v =>
+            v.text("title", "How much of it shows", v.style(text_style(13.5, ui.FACE_REGULAR, p.text)))
+            v.space()
+            volume_bar(p, mut v, "slider", "How much of it shows", shown, 150.0, true, { n => .Set(.PictureShown(n)) })
+            v.row("percent", ui.Box { w: .Fixed(38.0) }) { mut v => v.text("n", "${shown}%", v.style(text_style(12.5, ui.FACE_REGULAR, p.text))) }
+        } })
+    }
+    tip = tip.or(told(mut v, "reset", 48.0, .Reset) { mut v => v.row("row", ui.Box { align: .Center, h: .Fill, pad: ui.Insets.xy(INSET, 0.0) }) { mut v =>
+        v.text("title", "Black and white, Cozy and Clean, as at first", v.style(text_style(13.5, ui.FACE_REGULAR, p.text)))
+        v.space()
+        button(p, mut v, "reset", "Reset appearance", if plain { .Off } else { .Glass }, .Set(.PlainLooks))
+    } })
+    (field, well, tip)
+}
+
+/// Draws a button `w` wide, and says `tip` while the pointer is on it.
+priv fn resting(mut v: ui.View<Msg>, key: str, w: f32, tip: Tip, body: |mut ui.View<Msg>| -> ()) -> Tip {
+    let under = false
+    v.row(key, ui.Box { w: .Fixed(w), h: .Hug }) { mut v => under = v.hover_within(v.scope_id()); body(mut v) }
+    if under { tip } else { .Nothing }
+}
+
+/// The library in small, made of what it is made of. None of it can be pressed.
+priv fn preview(s: State, w: f32, mut v: ui.View<Msg>) {
+    let p = s.ink
+    let small = ui.Font.sized(12.5, ui.FACE_REGULAR)
+    let size = size_of(s.looks.card_size)
+    let clip_w: f32 = [100.0f32, 130.0, 160.0][std.num.min(s.looks.card_size, 2).to_u64()]
+    let clip_h = clip_w * 9.0 / 16.0
+    v.stack("strip", ui.Box { h: .Fixed(124.0), style: v.style(ui.Style { radius: 13.0, clip_children: true, bg: .Some(p.bg), border_w: 1.0, border: .Some(p.line) }) }) { mut v =>
+        v.decorative()
+        if s.wall is .Some(own) { hung(mut v, own, w, 124.0) }
+        else if p.glow > 0.0 { v.rect("light", ui.Box { h: .Fill, style: v.style(ui.Style { gradient: .Some(ui.Gradient { from: p.top, to: p.bg, vertical: true }) }) }) }
+        v.row("things", ui.Box { h: .Fill, align: .Center, gap: 20.0, pad: ui.Insets.xy(18.0, 0.0) }) { mut v =>
+            v.col("clip", ui.Box { w: .Fixed(clip_w), gap: 6.0 }) { mut v =>
+                v.stack("picture", ui.Box { h: .Fixed(clip_h) }) { mut v =>
+                    shade(p, mut v, 12.0)
+                    halo(p, mut v, clip_w, clip_h, 12.0)
+                    v.rect("scene", ui.Box { h: .Fill, style: v.style(ui.Style { radius: 12.0, gradient: .Some(ui.Gradient { from: ui.Color.mix_srgb(p.stage, p.halo, 0.42), to: p.stage, vertical: true }) }) })
+                    v.rect("slide", ui.Box { h: .Fill, style: v.style(slide(p, 12.0, false, true)) })
+                    v.row("tags", ui.Box { h: .Fill, align: .End, gap: 6.0, pad: ui.Insets.all(7.0) }) { mut v => tag(p, mut v, "kills", "3 kills", size.tag - 1.0, true); v.space(); tag(p, mut v, "length", "0:30", size.tag - 1.0, false) }
+                }
+                v.text("title", "Ace on Mirage", v.style(text_style(size.title, ui.FACE_MEDIUM, p.text)))
+            }
+            v.col("words", ui.Box { gap: 9.0 }) { mut v =>
+                v.row("head", ui.Box { h: .Fixed(22.0), gap: 9.0, align: .Center }) { mut v =>
+                    v.text("title", "Today \u{b7} Overwatch", v.style(text_style(15.0, ui.FACE_SEMIBOLD, p.text)))
+                    capsule(p, mut v, "count", "6")
+                }
+                v.text("muted", cut(mut v, "Press Ctrl+F9 to save the last 30 seconds.", small, w - 284.0 - clip_w), v.style(ui.Style { font: small, color: .Some(p.muted) }))
+                v.row("pill", ui.Box { h: .Fixed(28.0) }) { mut v => status_pill(p, mut v, "Ready to clip Desktop", p.ready, false, 220.0) }
+            }
+            v.col("keys", ui.Box { w: .Fixed(176.0), gap: 12.0 }) { mut v =>
+                v.row("buttons", ui.Box { h: .Fixed(BUTTON_H), gap: 10.0 }) { mut v => still(p, mut v, "main", "Record", true, 83.0); still(p, mut v, "other", "Settings", false, 83.0) }
+                v.row("held", ui.Box { h: .Fixed(24.0), gap: 14.0, align: .Center }) { mut v => switch_face(p, mut v, true); v.stack("volume", ui.Box { w: .Fixed(116.0), h: .Fixed(24.0) }) { mut v => volume_face(p, mut v, 60, 116.0) } }
+            }
+        }
+    }
+}
+
+/// A button that is only looked at.
+priv fn still(p: Ink, mut v: ui.View<Msg>, key: str, label: str, on: bool, w: f32) {
+    v.stack(key, ui.Box { w: .Fixed(w), h: .Fixed(BUTTON_H) }) { mut v =>
+        if on { halo(p, mut v, w, BUTTON_H, KEY_R); blood(p, mut v, "blood", w, BUTTON_H, KEY_R, 0.0) }
+        else { v.rect("glass", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(p.key), border: .Some(p.rim), ..glass(p, KEY_R) }) }) }
+        v.col("face", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => v.text("label", label, v.style(text_style(13.0, ui.FACE_MEDIUM, if on { p.on_accent } else { p.text }))) }
+    }
+}
+
+/// The themes as they are laid out: the plain ones first.
+priv const SHOWN: [u32; 8] = [6, 7, 0, 1, 2, 3, 4, 5]
+
+/// A theme, in its own colours.
+priv fn theme_tile(p: Ink, theme: u32, on: bool, w: f32, mut v: ui.View<Msg>) {
+    let c = clip.colours_of(theme)
+    let name = clip.THEMES[theme.to_u64()]
+    let (bg, pane, text) = (rgb(c.background, 1.0), rgb(c.surface, 1.0), rgb(c.text, 1.0))
+    v.stack(name, ui.Box { w: .Fixed(w), h: .Fixed(THEME_H) }) { mut v =>
+        if on { halo(p, mut v, w, THEME_H, 11.0) }
+        let hit = v.style(ui.Style {
+            font: ui.Font.sized(0.0, 0u8), radius: 11.0, bg: .Some(bg), border_w: if on { 2.0 } else { 1.0 }
+            border: .Some(if on { p.accent_line } else { p.line }), hover_border: .Some(if on { p.accent_line } else { p.rim_hover }), pressed_border: .Some(p.accent_line)
+        })
+        v.button_box("hit", name, .Fill, .Fill, hit, .Set(.Theme(theme)))
+        v.describe(if on { ui.SELECTED } else { 0u8 }, "")
+        v.col("face", ui.Box { h: .Fill, justify: .Center, gap: 8.0, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+            v.decorative()
+            v.row("top", ui.Box { h: .Fixed(18.0), align: .Center }) { mut v =>
+                v.text("name", name, v.style(text_style(13.0, ui.FACE_MEDIUM, text)))
+                v.space()
+                if on { v.system_symbol("on", "checkmark", 14.0, 12.0, ui.FACE_REGULAR, ui.IconTint.Color { color: text }) }
+            }
+            v.row("inks", ui.Box { h: .Fixed(10.0), gap: 5.0 }) { mut v =>
+                v.rect("accent", ui.Box { w: .Fixed(30.0), h: .Fill, style: v.style(ui.Style { corners: .Capsule, bg: .Some(rgb(c.accent, 1.0)) }) })
+                v.rect("pane", ui.Box { w: .Fixed(18.0), h: .Fill, style: v.style(ui.Style { corners: .Capsule, bg: .Some(pane), border_w: 1.0, border: .Some(text.with_alpha(0.28)) }) })
+                v.rect("muted", ui.Box { w: .Fixed(10.0), h: .Fill, style: v.style(ui.Style { corners: .Capsule, bg: .Some(rgb(c.muted, 1.0)) }) })
+            }
+        }
+    }
+}
+
+priv fn slot_name(slot: clip.Slot) -> str { match slot { .Accent => "Accent", .Halo => "Halo", .Background => "Background", .Surface => "Surface", .Text => "Text", .Muted => "Muted text" } }
+
+/// One of the six colours, which opens the picker. Returns where it is.
+priv fn colour_well(p: Ink, slot: clip.Slot, now: u32, open: bool, w: f32, mut v: ui.View<Msg>) -> ui.Id {
+    let name = slot_name(slot)
+    let id = ui.Id.none()
+    v.stack(name, ui.Box { w: .Fixed(w), h: .Fixed(40.0) }) { mut v =>
+        id = v.scope_id().child("hit")
+        let hit = v.style(ui.Style {
+            font: ui.Font.sized(0.0, 0u8), radius: 10.0, bg: .Some(p.key), hover_bg: .Some(p.key_hover), pressed_bg: .Some(p.key_press)
+            border_w: if open { 1.5 } else { 1.0 }, border: .Some(if open { p.accent_line } else { p.line }), hover_border: .Some(if open { p.accent_line } else { p.rim_hover }), pressed_border: .Some(p.accent_line)
+        })
+        v.button_box("hit", "${name}, ${clip.hex_name(now)}", .Fill, .Fill, hit, .PickColour(slot))
+        v.row("face", ui.Box { h: .Fill, align: .Center, gap: 9.0, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+            v.decorative()
+            v.rect("colour", ui.Box { w: .Fixed(22.0), h: .Fixed(22.0), style: v.style(ui.Style { radius: 7.0, bg: .Some(rgb(now, 1.0)), border_w: 1.0, border: .Some(p.text.with_alpha(0.35)) }) })
+            v.text("name", name, v.style(text_style(13.0, ui.FACE_REGULAR, p.text)))
+            v.space()
+            v.text("hex", clip.hex_name(now), v.style(text_style(12.5, ui.FACE_REGULAR, p.subtle)))
+        }
+    }
+    id
+}
+
+priv const DIAL_LABEL: f32 = 86.0
+priv const DIAL_VALUE: f32 = 48.0
+
+/// Three bars and a hexadecimal number for the colour that was opened. Returns where the number is typed.
+priv fn picker(s: State, k: Picking, w: f32, mut v: ui.View<Msg>) -> ui.Id {
+    let p = s.ink
+    let id = ui.Id.none()
+    let c = k.hsv
+    let now = k.colours.at(k.slot)
+    let bar = w - 28.0 - DIAL_LABEL - DIAL_VALUE - 20.0
+    v.col("picker", ui.Box { pad: ui.Insets { left: INSET, top: 0.0, right: INSET, bottom: 8.0 } }) { mut v =>
+        v.col("pane", ui.Box { gap: 8.0, style: v.style(ui.Style { pad: ui.Insets.all(14.0), ..groove(p, 12.0, false) }) }) { mut v =>
+            v.text("title", slot_name(k.slot), v.style(text_style(14.0, ui.FACE_SEMIBOLD, p.text)))
+            let hues: Vec<ui.Color> = [rgb(Hsv { h: i.to_f32() * 60.0, s: 100.0, v: 100.0 }.hex(), 1.0) for i in 0..7u32]
+            let held = rgb(now, 1.0)
+            dial_row(p, mut v, "Hue", c.h, 360.0, "\u{b0}", bar, hues, rgb(Hsv { h: c.h, s: 100.0, v: 100.0 }.hex(), 1.0), { x => .Dial(Hsv { h: x, ..c }) })
+            dial_row(p, mut v, "Saturation", c.s, 100.0, "%", bar, [rgb(Hsv { s: 0.0, ..c }.hex(), 1.0), rgb(Hsv { s: 100.0, ..c }.hex(), 1.0)], held, { x => .Dial(Hsv { s: x, ..c }) })
+            dial_row(p, mut v, "Brightness", c.v, 100.0, "%", bar, [rgb(0x000000, 1.0), rgb(Hsv { v: 100.0, ..c }.hex(), 1.0)], held, { x => .Dial(Hsv { v: x, ..c }) })
+            v.row("end", ui.Box { h: .Fixed(36.0), align: .Center, gap: 10.0 }) { mut v =>
+                v.rect("colour", ui.Box { w: .Fixed(36.0), h: .Fixed(32.0), style: v.style(ui.Style { radius: 9.0, bg: .Some(held), border_w: 1.0, border: .Some(p.text.with_alpha(0.35)) }) })
+                v.stack("hex", ui.Box { w: .Fixed(112.0), h: .Fixed(32.0) }) { mut v =>
+                    id = v.scope_id().child("field")
+                    let style = v.style(ui.Style {
+                        font: ui.Font.sized(13.0, ui.FACE_MEDIUM), color: .Some(p.text), caret_ink: .Some(caret_ink(s)), pad: ui.Insets.xy(11.0, 7.0)
+                        radius: 9.0, bg: .Some(p.pane), border_w: 1.0, border: .Some(if k.bad { p.danger } else if s.focus == id { p.accent_line } else { p.rim })
+                    })
+                    v.text_field("field", "Hex", k.hex, ui.FieldSpec { h: .Fill, style }, { move change => .Hex(change) })
+                    v.on_key(.Enter, ui.Mods {}, .HexNow)
+                    v.on_key(.Escape, ui.Mods {}, .PickCancel)
+                }
+                if k.bad { v.text("bad", "Six digits, 0\u{2013}9 and A\u{2013}F", v.style(text_style(12.5, ui.FACE_REGULAR, p.danger))) }
+                v.space()
+                button(p, mut v, "cancel", "Cancel", .Glass, .PickCancel)
+                button(p, mut v, "done", "Done", .Blood, .PickDone)
+            }
+        }
+        v.key(.Escape, ui.Mods {}, .PickCancel)
+    }
+    id
+}
+
+priv fn dial_row(p: Ink, mut v: ui.View<Msg>, label: str, now: f32, most: f32, unit: str, w: f32, paint: [ui.Color], held: ui.Color, change: |f32| -> Msg) {
+    v.row(label, ui.Box { h: .Fixed(28.0), align: .Center, gap: 10.0 }) { mut v =>
+        v.row("name", ui.Box { w: .Fixed(DIAL_LABEL) }) { mut v => v.text("text", label, v.style(text_style(13.0, ui.FACE_REGULAR, p.muted))) }
+        dial(p, mut v, "dial", label, now, most, w, paint, held, change)
+        v.row("value", ui.Box { w: .Fixed(DIAL_VALUE) }) { mut v => v.text("text", "${now.round().to_u32()}${unit}", v.style(text_style(12.5, ui.FACE_MEDIUM, p.text))) }
+    }
+}

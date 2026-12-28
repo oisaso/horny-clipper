@@ -1,0 +1,222 @@
+/// The user's own picture behind the window. A copy of it is kept beside the settings, no larger than it needs to be. It
+/// is mixed with the theme's background by as much as words need to be read on it, whatever it shows.
+namespace library
+
+priv const WALL_KINDS: str = "*.png;*.jpg;*.jpeg;*.webp;*.bmp;*.gif"
+/// The longest side it is kept with.
+priv const WALL_MOST: u32 = 1920
+/// Files that are larger are no pictures for this.
+priv const WALL_BYTES: u64 = 100_000_000
+
+/// The picture as it is drawn.
+@derive(Copy) pub struct Wall { pub image: ui.ImageId, pub w: u32, pub h: u32 }
+
+/// What it is mixed with, as 0xRRGGBB, and how much of it is wanted, in percent. `turn` is another for each picture.
+@derive(Copy, Eq) pub struct Veil { bg: u32, text: u32, muted: u32, shown: u32, turn: u64 }
+
+/// Behind everything, `w` by `h`: the picture covers all of it, from its middle.
+pub fn hung(mut v: ui.View<Msg>, wall: Wall, w: f32, h: f32) {
+    let k = std.num.max(w / std.num.max(wall.w, 1).to_f32(), h / std.num.max(wall.h, 1).to_f32())
+    let size = ui.Size { w: wall.w.to_f32() * k, h: wall.h.to_f32() * k }
+    v.col("wall", ui.Box { h: .Fill, align: .Center, justify: .Center, style: v.style(rising(0.0, ui.Style {})) }) { mut v => v.decorative(); v.image("picture", size, wall.image) }
+}
+
+/// The veil for how the library looks now, if there is a picture.
+priv fn State.veil(s: State) -> Option<Veil> {
+    if s.settings.picture.len() == 0 { return .None }
+    .Some(Veil { bg: hex_of(s.ink.bg), text: hex_of(s.ink.text), muted: hex_of(s.ink.muted), shown: s.settings.picture_shown, turn: s.wall_turn })
+}
+
+/// Has the picture made again when something about it has changed. One at a time: while a colour is dragged, the next one is
+/// made when the last one is there.
+pub fn State.hang(mut s: State, d: Desk) needs { win.Os, ui.WindowHost } {
+    if s.walling { return }
+    let want = s.veil()
+    if want == s.walled { return }
+    s.walled = want
+    if want is .Some(veil) { s.walling = true; d.add(.Wall(veil)); s.waiting += 1 } else { s.bare() }
+}
+
+/// Takes the picture off.
+pub fn State.bare(mut s: State) needs { ui.WindowHost } {
+    if s.wall is .Some(w) { let _ = ui.WindowHost.release_image(s.host, w.image.raw.to_u64()); s.wall = .None; s.ink = s.ink_now(); s.dirty = true }
+}
+
+/// Shows it. The one before goes when the new one is there.
+pub fn State.cover(mut s: State, picture: win.Picture) needs { ui.WindowHost } {
+    let old = s.wall
+    let id = ui.WindowHost.image(s.host, 0, picture.rgba.view_of(), picture.w.to_u64(), picture.h.to_u64()).to_u32()
+    s.wall = .Some(Wall { image: ui.ImageId { raw: id }, w: picture.w, h: picture.h })
+    if old is .Some(w) { let _ = ui.WindowHost.release_image(s.host, w.image.raw.to_u64()) }
+    s.ink = s.ink_now()
+    s.dirty = true
+}
+
+/// The colours for the looks. On a picture there is no room for words that are fainter than they have to be.
+pub fn State.ink_now(s: State) -> Ink {
+    let p = ink_of(s.looks)
+    if s.wall.is_some() { p.subtle = p.muted }
+    p
+}
+
+/// Asks for a picture.
+pub fn State.pick_picture(mut s: State, d: Desk) needs { win.Os, std.Unsafe } {
+    let path = win.pick_file(s.window, "Pictures", WALL_KINDS)
+    if path.len() == 0 { return }
+    d.add(.Hang(path))
+    s.waiting += 1
+    s.say("Reading the picture")
+}
+
+/// Forgets the picture. The user's own file stays where it is; only the copy goes.
+pub fn State.no_picture(mut s: State) needs { win.Os, std.Unsafe, std.sys.Fs } {
+    if s.settings.picture.len() == 0 { return }
+    s.settings.picture = ""
+    s.settings.picture_shown = 100
+    let _ = try { std.sys.Fs.remove(win.picture_path())?; true } catch { std.sys.IoError { .. } => false }
+}
+
+/// Keeps a copy of a picture, and gives its name.
+pub fn keep_picture(path: str) -> Done needs { win.Os, std.Unsafe, std.sys.Fs } {
+    try {
+        if std.sys.Fs.stat(path)?.len > WALL_BYTES { return .Unmade("This picture is too large") }
+        let bytes = std.sys.Fs.read(path)?
+        let i = image.decode(bytes, image.Caps {})?
+        if i.w < 16 || i.h < 16 { return .Unmade("This picture is too small to stand behind the window") }
+        let (w, h) = wall_size(i.w, i.h)
+        if w != i.w { bytes = image.png_encode(image.resize(i, w, h)?)? }
+        let to = win.picture_path()
+        std.sys.Fs.make_dir_all(win.folder_of(to))?
+        std.sys.Fs.write(to, bytes)?
+        .Hung(last_part(path))
+    } catch {
+        std.sys.IoError { .. } => .Unmade("Could not read the picture, or keep a copy of it")
+        _ => .Unmade("This picture cannot be opened. Try a PNG or a JPEG.")
+    }
+}
+
+/// How large it is kept: in its own shape, and never larger than it was.
+priv fn wall_size(w: u32, h: u32) -> (u32, u32) {
+    let long = std.num.max(w, h)
+    if long <= WALL_MOST { return (w, h) }
+    (fit_side(w, long), fit_side(h, long))
+}
+
+priv fn fit_side(n: u32, long: u32) -> u32 { std.num.max((n.to_u64() * WALL_MOST.to_u64() / long.to_u64()).to_u32(), 1) }
+
+/// Reads the copy and mixes it with the veil.
+pub fn make_wall(veil: Veil) -> Done needs { win.Os, std.Unsafe, std.sys.Fs } {
+    try {
+        let i = image.decode(std.sys.Fs.read(win.picture_path())?, image.Caps {})?
+        let (w, h) = (i.w, i.h)
+        .Walled(win.Picture { w, h, rgba: veiled(i.pixels, veil) })
+    } catch {
+        std.sys.IoError { .. } => .NoWall("The background picture is gone. Choose it again in Settings.")
+        _ => .NoWall("The background picture cannot be opened. Choose it again in Settings.")
+    }
+}
+
+/// How much of a step from one byte to another there is, `k` of 1024.
+priv fn between(from: u32, to: u32, k: u32) -> u8 { ((from * (1024 - k) + to * k + 512) >> 10).to_u8() }
+
+/// The picture as it is drawn: laid on the background where it can be seen through, then mixed with it.
+priv fn veiled(pixels: [u8], veil: Veil) -> Vec<u8> {
+    let bg: [u32; 3] = [veil.bg >> 16 & 255, veil.bg >> 8 & 255, veil.bg & 255]
+    let k = (strength(shades(pixels, bg), veil) * veil.shown.to_f32() / 100.0 * 1024.0).to_u32()
+    // For each part of a colour, what each byte of it becomes.
+    let red: Vec<u8> = [between(bg[0], n, k) for n in 0..256u32]
+    let green: Vec<u8> = [between(bg[1], n, k) for n in 0..256u32]
+    let blue: Vec<u8> = [between(bg[2], n, k) for n in 0..256u32]
+    let out = Vec.with_capacity<u8>(pixels.len())
+    for i in 0..pixels.len() / 4 {
+        let at = i * 4
+        let a = pixels[at + 3].to_u32()
+        if a == 255 {
+            out.push(red[pixels[at].to_u64()])
+            out.push(green[pixels[at + 1].to_u64()])
+            out.push(blue[pixels[at + 2].to_u64()])
+        } else {
+            out.push(red[over(pixels[at], bg[0], a)])
+            out.push(green[over(pixels[at + 1], bg[1], a)])
+            out.push(blue[over(pixels[at + 2], bg[2], a)])
+        }
+        out.push(255)
+    }
+    out
+}
+
+/// One part of a colour that can be seen through, on the background.
+priv fn over(c: u8, bg: u32, a: u32) -> u64 { ((c.to_u32() * a + bg * (255 - a) + 127) / 255).to_u64() }
+
+/// Colours that are close to each other in a picture: how many points have one of them, and all of those added up.
+@derive(Copy) priv struct Shades { n: u32 = 0, r: u32 = 0, g: u32 = 0, b: u32 = 0 }
+
+/// The colours of the picture, in 4096 groups.
+priv fn shades(pixels: [u8], bg: [u32; 3]) -> Vec<Shades> {
+    let all: Vec<Shades> = [Shades {} for _ in 0..4096u32]
+    // Every third point says enough.
+    let at: u64 = 0
+    while at + 3 < pixels.len() {
+        let a = pixels[at + 3].to_u32()
+        let (r, g, b) = (over(pixels[at], bg[0], a), over(pixels[at + 1], bg[1], a), over(pixels[at + 2], bg[2], a))
+        let i = (r >> 4) << 8 | (g >> 4) << 4 | b >> 4
+        let c = all[i]
+        all[i] = Shades { n: c.n + 1, r: c.r + r.to_u32(), g: c.g + g.to_u32(), b: c.b + b.to_u32() }
+        at += 12
+    }
+    [c for c in all if c.n > 0]
+}
+
+/// The largest part of the picture, up to 1, with which small print is still read nearly everywhere on it.
+priv fn strength(all: [Shades], veil: Veil) -> f32 {
+    if reads(all, veil, 1.0) { return 1.0 }
+    let (fine, much): (f32, f32) = (0.0, 1.0)
+    for _ in 0..7u32 { let k = (fine + much) * 0.5; if reads(all, veil, k) { fine = k } else { much = k } }
+    fine
+}
+
+/// Whether words are read on all but one point in two hundred, when this much of the picture is in what is behind them.
+priv fn reads(all: [Shades], veil: Veil, k: f32) -> bool {
+    let bg = rgb(veil.bg, 1.0)
+    let words = [rgb(veil.text, 1.0), rgb(veil.muted, 1.0)]
+    let (points, bad): (u32, u32) = (0, 0)
+    for c in all {
+        let on = mix(bg, rgb(c.r / c.n << 16 | c.g / c.n << 8 | c.b / c.n, 1.0), k)
+        let fine = true
+        // On the other side of the words there may be contrast too, but not on the way there.
+        for w in words { if contrast(w, on) < READABLE + 0.1 || (brightness(w) > brightness(bg)) != (brightness(w) > brightness(on)) { fine = false } }
+        points += c.n
+        if !fine { bad += c.n }
+    }
+    bad * 200 <= points
+}
+
+test "words are read on any picture, in every theme" {
+    for t in 0..8u32 {
+        let p = ink_of(clip.Appearance { theme: t, ..clip.Appearance {} }.sane())
+        let veil = Veil { bg: hex_of(p.bg), text: hex_of(p.text), muted: hex_of(p.muted), shown: 100, turn: 1 }
+        for (r, g, b) in [(255u8, 255u8, 255u8), (0, 0, 0), (128, 128, 128), (255, 0, 0), (0, 255, 0), (0, 0, 255), (255, 255, 0), (120, 200, 240)] {
+            let px: Vec<u8> = []
+            for _ in 0..400u32 { px.push(r); px.push(g); px.push(b); px.push(255) }
+            let out = veiled(px, veil)
+            let on = rgb(out[0].to_u32() << 16 | out[1].to_u32() << 8 | out[2].to_u32(), 1.0)
+            assert contrast(p.muted, on) >= READABLE && contrast(p.text, on) >= READABLE
+        }
+    }
+}
+
+test "a picture is mixed as much as is wanted, and only where it is" {
+    let veil = Veil { bg: 0x000000, text: 0xffffff, muted: 0xa6a6a6, shown: 0, turn: 1 }
+    let px: Vec<u8> = []
+    for _ in 0..200u32 { for b in [40u8, 20, 60, 255, 200, 200, 200, 0] { px.push(b) } }
+    assert !veiled(px, veil).any({ b => b != 0 && b != 255 })
+    // Dark enough as it is: all of it is seen, and where there is none, the background.
+    let out = veiled(px, Veil { shown: 100, ..veil })
+    assert out[0..8].to_vec() == [40u8, 20, 60, 255, 0, 0, 0, 255] && out.len() == px.len()
+    let half = veiled(px, Veil { shown: 50, ..veil })
+    assert half[0] == 20 && half[1] == 10 && half[2] == 30
+}
+
+test "a picture is kept in its shape" {
+    assert wall_size(1920, 1080) == (1920, 1080) && wall_size(3840, 2160) == (1920, 1080) && wall_size(1000, 4000) == (480, 1920) && wall_size(100_000, 2) == (1920, 1)
+}

@@ -1,0 +1,191 @@
+/// Draws every page without a window, with text of one width, and looks for what overlaps, does not fit
+/// or cannot be pressed.
+namespace library
+
+priv const SIZES: [(f32, f32); 3] = [(760.0, 540.0), (1120.0, 760.0), (1440.0, 900.0)]
+
+/// What is wrong with a page at a size, in words. Empty when nothing is.
+priv fn wrong(s: State, w: f32, h: f32) -> str {
+    let scene = ui.Scene.open<Msg>(512, w, h)
+    let shell = ui.FakeShell {}
+    for _ in 0..2 { let _ = scene.step_with(s, mut shell, ui.OutlineText {}, { s, mut v => let _ = draw(s, mut v) }) }
+    let out = ""
+    if shell.quads == 0 { out = "nothing was drawn" }
+    for f in ui.lint_layout(scene, ui.LayoutLintConfig { viewport: ui.Rect.new(0.0, 0.0, w, h) }) {
+        let bad = match f.rule { .ZeroSizeInteractive | .DuplicateSiblingKey | .ContentOverflow => true, _ => false }
+        if bad { out = "${out}\n${f.detail} at ${f.rect.x},${f.rect.y} ${f.rect.w}x${f.rect.h}, ${f.measured} of ${f.limit}" }
+    }
+    out
+}
+
+priv fn drawn(s: State, what: str) {
+    for (w, h) in SIZES {
+        let bad = wrong(s, w, h)
+        // So that a failure says where and what.
+        if bad.len() > 0 { bad = "${what} at ${w}x${h}:${bad}" }
+        assert bad == ""
+    }
+}
+
+priv fn running(mut s: State) { s.scanned = true; s.recorder = Recorder { running: true, text: "Desktop" } }
+
+priv fn themed(mut s: State, theme: u32) { s.settings.appearance.use_theme(theme); s.repaint() }
+
+test "the library is drawn without clips" {
+    let s = filled()
+    s.all = []
+    s.words = []
+    s.scanned = true
+    s.refilter()
+    drawn(s, "empty and off")
+    running(mut s)
+    drawn(s, "empty")
+    s.settings.folder = "Z:\\A folder with a long name\\on a drive that is not there\\and more of it still\\Clips"
+    s.lost_folder = true
+    drawn(s, "lost folder")
+}
+
+test "the library is drawn in every way it is put together" {
+    let s = filled()
+    running(mut s)
+    for (by, _) in GROUPINGS { let _ = s.sift(.GroupBy(by)); drawn(s, "group") }
+    s.recorder.taping = .Some(3599)
+    drawn(s, "recording")
+    s.recorder = Recorder {}
+    drawn(s, "off")
+    running(mut s)
+    s.star([s.items[0].path.clone()])
+    for size in 0..3u32 { s.settings.appearance.card_size = size; s.repaint(); s.page = .Clips; drawn(s, "cards"); s.page = .Settings; drawn(s, "cards in settings") }
+    s.page = .Clips
+    s.toggle(0)
+    drawn(s, "selecting")
+}
+
+test "nothing found, menus and questions are drawn" {
+    let s = filled()
+    running(mut s)
+    s.popped = .Some((Pop.Games, 300.0, 100.0))
+    drawn(s, "games")
+    s.popped = .Some((Pop.Sorts, 700.0, 100.0))
+    drawn(s, "orders")
+    s.popped = .None
+    s.menu = .Some(Menu { index: 0, x: 740.0, y: 530.0 })
+    drawn(s, "menu")
+    s.menu = .None
+    s.doomed = [s.items[0].path.clone()]
+    drawn(s, "confirm")
+    s.doomed = []
+    let _ = s.sift(.OnlyFavorites)
+    drawn(s, "no favorites")
+    let _ = s.sift(.Find("a search that nothing has and that is a good deal longer than the field it is typed in"))
+    drawn(s, "nothing found")
+}
+
+test "every theme is drawn on every page" {
+    let s = filled()
+    running(mut s)
+    for theme in [0u32, 2, 6, 7] {
+        themed(mut s, theme)
+        s.page = .Clips
+        drawn(s, "clips")
+        s.page = .Settings
+        drawn(s, "settings")
+        let _ = s.pick(.PickColour(.Accent))
+        drawn(s, "picker")
+        let _ = s.pick(.PickCancel)
+        s.page = .Builds
+        drawn(s, "builds")
+    }
+}
+
+test "every microphone can be picked, and none" {
+    let s = filled()
+    running(mut s)
+    s.page = .Settings
+    drawn(s, "no microphone")
+    s.microphones = [win.Microphone { id: "a", name: "Microphone (A device with a very long name that Windows shows in full)" }, win.Microphone { id: "b", name: "Headset" }]
+    for (on, id) in [(false, ""), (true, ""), (true, "b"), (true, "gone")] { s.settings.microphone = on; s.settings.microphone_id = id.clone(); drawn(s, "microphones") }
+}
+
+test "sounds are chosen for every event, also own ones" {
+    let s = filled()
+    running(mut s)
+    s.page = .Settings
+    for i in 0..clip.EVENTS.len() {
+        s.tuning = i
+        drawn(s, "sounds")
+        s.settings.own_sounds[i] = "A sound with a name that is much longer than there is room for it on its tile.mp3"
+        s.settings.tunes[i] = clip.OWN_TUNE
+        drawn(s, "own sound")
+    }
+}
+
+test "every page is drawn on the user's own picture, whatever its shape" {
+    let s = filled()
+    running(mut s)
+    s.settings.picture = "A picture with a name that is much longer than there is room for it beside the buttons.png"
+    for (w, h) in [(1920u32, 1080u32), (400, 1900), (1920, 60), (16, 16)] {
+        s.wall = .Some(Wall { image: ui.ImageId { raw: 9 }, w, h })
+        for page in [Page.Clips, .Settings, .Builds] { s.page = page; drawn(s, "own picture") }
+    }
+}
+
+test "words about a setting fit at every edge" {
+    let s = filled()
+    running(mut s)
+    s.page = .Settings
+    for tip in [Tip.Link, .Picture, .PictureShown, .Tunes, .OwnTune, .Smear, .Blur, .Microphone, .Codec, .Seconds, .Display, .Style, .Colour(.Text)] {
+        for (x, y) in [(2.0f32, 2.0f32), (758.0, 538.0), (380.0, 300.0)] { s.tip = tip; s.tip_x = x; s.tip_y = y; drawn(s, "tip") }
+    }
+}
+
+test "a clip is drawn, also while it is trimmed" {
+    let s = filled()
+    running(mut s)
+    let item = s.items[0].clone()
+    item.marks = [clip.Mark { at: 30_000_000, what: .Kill }, clip.Mark { at: 50_000_000, what: .Own }]
+    s.open = .Some(Opened { to: item.seconds, item })
+    s.page = .Clip
+    drawn(s, "clip")
+    s.with_open { mut o => o.from = 2.0; o.to = 9.5 }
+    drawn(s, "trimmed")
+    s.full = true
+    drawn(s, "full screen")
+    s.bars = false
+    drawn(s, "full screen without controls")
+    s.full = false
+    s.bars = true
+    s.filtering = true
+    themed(mut s, 7)
+    drawn(s, "markers")
+}
+
+test "the choice of motion blur is drawn, and one that is being made" {
+    let s = filled()
+    running(mut s)
+    let item = s.items[0].clone()
+    item.marks = [clip.Mark { at: 30_000_000, what: .Kill }]
+    let path = item.path.clone()
+    s.open = .Some(Opened { to: item.seconds, item })
+    s.with_open { mut o => o.from = 2.0; o.to = 9.5 }
+    s.page = .Clip
+    for level in 0..4u32 { s.smear = .Some(Smear { path: path.clone(), origin: path.clone(), level }); drawn(s, "choice"); s.smear = .Some(Smear { path: path.clone(), origin: path.clone(), level, had: 120 }); s.settings.blur = 2; drawn(s, "recorded with blur") }
+    s.smearing = true
+    s.smeared = 100
+    drawn(s, "being made")
+    s.smear = .None
+    drawn(s, "being made, without the question")
+}
+
+test "many games fit, with the others behind a button" {
+    let s = filled()
+    running(mut s)
+    for i in 0..40u64 { let g = "A game with quite a long name, number ${i}"; s.all.push(Item { source: g.clone(), path: "C:\\V\\${g}\\x.mp4", ..s.all[0].clone() }) }
+    s.words = [words_of(i, 0, 0) for i in s.all]
+    s.refilter()
+    drawn(s, "many games")
+    let _ = s.sift(.OfGame("A game with quite a long name, number 39"))
+    drawn(s, "one of many")
+    s.popped = .Some((Pop.Games, 300.0, 100.0))
+    drawn(s, "all of them")
+}

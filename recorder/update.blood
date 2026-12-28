@@ -1,0 +1,143 @@
+/// Updates itself, so that nobody has to close Horny Clipper for it: looks into the folder of updates, which
+/// `online.blood` fills, now and then, waits until nothing is lost by a restart, and hands over to Velopack's `Update.exe`, which waits
+/// for this program to end, swaps the new version in, and starts it.
+namespace recorder
+
+/// How often the folder is looked into.
+priv const LOOK_EVERY: i64 = 15 * clip.SECOND
+/// A clip of a game may still be wanted this long after it was closed.
+priv const AFTER_GAME: i64 = 180 * clip.SECOND
+/// How long nobody touched the computer, in milliseconds, while Horny Clipper's window is closed or open.
+priv const PAUSE: u32 = 10_000
+priv const LONG_PAUSE: u32 = 60_000
+/// What does not install is not tried for ever.
+priv const TRIES: u64 = 3
+/// Has the window opened again after an update.
+pub const REOPEN: str = "--reopen"
+
+pub struct Updates {
+    looked: i64 = 0
+    /// When a game last ran, or 0.
+    played: i64 = 0
+    found: Option<clip.Release> = .None
+    /// When the window was asked to close, or 0.
+    closing: i64 = 0
+    reopen: bool = false
+}
+
+/// What Horny Clipper and the user are doing.
+@derive(Copy) pub struct Doing {
+    pub busy: bool = false
+    pub playing: bool = false
+    /// Since a game last ran.
+    pub since_game: i64 = 0
+    pub untouched: u32 = 0
+    pub window: bool = false
+    pub window_busy: bool = false
+}
+
+/// Whether a restart now would go unnoticed.
+pub fn unnoticed(d: Doing) -> bool {
+    if d.busy || d.playing || d.since_game < AFTER_GAME { return false }
+    if d.window { !d.window_busy && d.untouched >= LONG_PAUSE } else { d.untouched >= PAUSE }
+}
+
+/// Installs an update if there is one and this is a good moment. True when it is time to quit for it.
+pub fn Updates.due(mut u: Updates, s: Shared) -> bool needs { win.Os, std.Unsafe, std.sys.Fs } {
+    let now = win.now()
+    let (game, busy) = s.control.with { mut c => (c.game, c.saving || c.requests.len() > 0 || c.reels.len() > 0) }
+    let playing = game != 0 && win.runs(game)
+    if playing { u.played = now }
+    if u.found.is_none() {
+        if now - u.looked < LOOK_EVERY { return false }
+        u.looked = now
+        u.found = waiting()
+        if u.found.is_none() { return false }
+    }
+    let window = win.window_titled("BloodUiWindowClass", "Horny Clipper")
+    let doing = Doing {
+        busy, playing, untouched: win.untouched(), window: window != 0
+        since_game: if u.played == 0 { AFTER_GAME } else { now - u.played }
+        window_busy: window != 0 && win.Api.get_prop(window, win.wide(win.BUSY).view_of()) != 0
+    }
+    // The window was asked to close and has a moment for it, whatever is touched meanwhile.
+    if u.closing != 0 && !busy && !playing {
+        if window != 0 {
+            if now - u.closing > 10 * clip.SECOND { u.closing = 0; u.reopen = false }
+            return false
+        }
+        return u.go()
+    }
+    u.closing = 0
+    if !unnoticed(doing) || win.look_at(win.Api.foreground_window()).game.is_some() { return false }
+    // Before anything closes for it.
+    if u.found is .Some(r) {
+        if !win.is_package("${win.updates_folder()}\\${r.file}", r) { let _ = note(r.version); u.found = .None; return false }
+    }
+    if window != 0 {
+        u.reopen = win.Api.is_iconic(window) == 0
+        u.closing = now
+        // WM_CLOSE
+        let _ = win.Api.post_message(window, 0x10, 0, 0)
+        return false
+    }
+    u.go()
+}
+
+/// The update in the folder, if it is newer than this and has not failed too often.
+priv fn waiting() -> Option<clip.Release> needs { win.Os, std.Unsafe, std.sys.Fs } {
+    let current = win.installed()
+    if current.len() == 0 || win.is_dev() { return .None }
+    let dir = win.updates_folder()
+    let feed = read_text("${dir}\\${win.UPDATES_FEED}")
+    if feed.len() == 0 { return .None }
+    let .Some(r) = (try { clip.newest(feed, current)? } catch { std.json.Bad { .. } => .None }) else { return .None }
+    if tried(read_text("${dir}\\tried"), r.version) >= TRIES { return .None }
+    .Some(r)
+}
+
+/// How often this version was tried, by what the file says: a version, a space and a number.
+pub fn tried(text: str, version: str) -> u64 {
+    let words = text.trim().split(" ")
+    if words.len() == 2 && words[0] == version { std.num.parse_u64(words[1]) ?? TRIES } else { 0 }
+}
+
+priv fn read_text(path: str) -> str needs { std.sys.Fs } {
+    try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
+}
+
+/// Notes that this version was tried once more. False when that failed.
+priv fn note(version: str) -> bool needs { win.Os, std.Unsafe, std.sys.Fs } {
+    let path = "${win.updates_folder()}\\tried"
+    let n = tried(read_text(path), version) + 1
+    try { std.sys.write_text(path, "${version} ${n}")?; true } catch { std.sys.IoError { .. } => false }
+}
+
+/// Starts `Update.exe`. False when it could not be noted that this was tried.
+priv fn Updates.go(mut u: Updates) -> bool needs { win.Os, std.Unsafe, std.sys.Fs } {
+    let .Some(r) = std.mem.take(mut u.found) else { return false }
+    let reopen = u.reopen
+    u.closing = 0
+    u.reopen = false
+    if !note(r.version) {
+        if reopen { win.open_path(library_path(), "") }
+        return false
+    }
+    win.open_path("${win.root()}\\Update.exe", "--silent apply --waitPid ${win.Api.process_id()} --package \"${win.updates_folder()}\\${r.file}\" -- --background${if reopen { " ${REOPEN}" } else { "" }}")
+    true
+}
+
+test "an update waits until nobody would notice" {
+    let calm = Doing { since_game: AFTER_GAME, untouched: PAUSE }
+    assert unnoticed(calm)
+    assert !unnoticed(Doing { busy: true, ..calm }) && !unnoticed(Doing { playing: true, ..calm })
+    assert !unnoticed(Doing { since_game: AFTER_GAME - 1, ..calm }) && !unnoticed(Doing { untouched: PAUSE - 1, ..calm })
+    assert !unnoticed(Doing { window: true, ..calm })
+    let open = Doing { window: true, untouched: LONG_PAUSE, ..calm }
+    assert unnoticed(open) && !unnoticed(Doing { window_busy: true, ..open })
+}
+
+test "a version that fails is given up, and the next one is not" {
+    assert tried("", "0.1.15") == 0 && tried("0.1.15 2", "0.1.15") == 2 && tried("0.1.15 3", "0.1.16") == 0
+    assert tried("0.1.15 x", "0.1.15") == TRIES
+}

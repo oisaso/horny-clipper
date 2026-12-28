@@ -1,0 +1,138 @@
+/// Links to clips. Only when the user asks for one, the clip goes to catbox.moe, which needs no account and
+/// plays it for whoever has the link. It keeps clips until nobody has watched them for two years.
+namespace library
+
+/// Where clips go.
+pub struct Place { pub host: str, pub port: u32, pub secure: bool }
+
+pub fn catbox() -> Place { Place { host: "catbox.moe", port: 443, secure: true } }
+
+priv const EDGE_OF_FORM: str = "----HornyClipper7f3a91c04be2"
+
+/// What comes before the file and after it. The file's own name says the game and the time, so it stays here.
+priv fn form(kind: str) -> (str, str) {
+    let mime = if kind == "png" { "image/png" } else { "video/mp4" }
+    let head = "--${EDGE_OF_FORM}\r\nContent-Disposition: form-data; name=\"reqtype\"\r\n\r\nfileupload\r\n--${EDGE_OF_FORM}\r\nContent-Disposition: form-data; name=\"fileToUpload\"; filename=\"clip.${kind}\"\r\nContent-Type: ${mime}\r\n\r\n"
+    (head, "\r\n--${EDGE_OF_FORM}--\r\n")
+}
+
+/// The most that catbox.moe takes, as its front page says: 200 MB.
+pub const MOST_SENT: u64 = 200 * 1024 * 1024
+
+/// Where its links go.
+priv const LINKS: str = "https://files.catbox.moe/"
+
+/// The link in an answer. Nothing else may get to the clipboard.
+priv fn link_in(answer: str) -> Option<str> {
+    let link = answer.trim()
+    if !link.starts_with(LINKS) || link.len() < LINKS.len() + 5 || link.len() > LINKS.len() + 64 { return .None }
+    for i in LINKS.len()..link.len() {
+        let c = link.byte(i)
+        let plain = c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '.' || c == '-' || c == '_'
+        if !plain { return .None }
+    }
+    .Some(link.clone())
+}
+
+/// What tells a file from others wherever it is moved: its size and when it was last changed. None when it is gone.
+pub fn mark_of(path: str) -> Option<(str, u64)> needs { std.sys.Fs } {
+    let stat = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => return .None }
+    .Some(("${stat.len} ${stat.modified.ns}", stat.len))
+}
+
+pub fn too_large(bytes: u64) -> str { "This one has ${(bytes + 1024 * 1024 - 1) / (1024 * 1024)} MB, and catbox.moe takes up to 200. Trim it, then make a link to the shorter one." }
+
+/// The code of a link that nobody wants any more.
+priv const STOPPED: u32 = 1
+
+/// Why there is no link, for whoever asked for it. `hr` is WinHTTP's code, or the server's.
+priv fn trouble(hr: u32) -> str {
+    match hr {
+        STOPPED => "Stopped. There is no link."
+        // It has no address, or nobody answers there.
+        12007 | 12029 => "catbox.moe cannot be reached. Check your internet connection. Some providers block catbox.moe."
+        12002 => "catbox.moe took too long to answer. Try again later."
+        12030 | 12152 => "The connection to catbox.moe broke off, so there is no link. Try again."
+        12175 | 12157 | 12045 | 12037 | 12038 => "The connection to catbox.moe is not safe, so nothing was sent."
+        413 => "This clip is too large for catbox.moe. Trim it, then make a link to the shorter one."
+        429 => "catbox.moe had too many clips from here. Try again later."
+        _ => "catbox.moe gave no link. Try again later."
+    }
+}
+
+/// Sends a clip and gives its link. `progress` gets how much is sent, in percent, and stops it with false.
+pub fn link_to(place: Place, path: str, progress: |u64| -> bool) -> str needs { win.Os, std.Unsafe, std.sys.Fs } fails { win.Error, std.sys.IoError } {
+    let (head, tail) = form(if std.text.ascii_lower_str(path).ends_with(".png") { "png" } else { "mp4" })
+    let bytes = std.sys.Fs.stat(path)?.len
+    if bytes == 0 { fail win.Error { what: "read the clip", hr: 0 } }
+    if bytes > MOST_SENT { fail win.Error { what: "make a link", hr: 413 } }
+    let file = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move file)
+    if !progress(0) { fail win.Error { what: "make a link", hr: STOPPED } }
+    let u = win.Upload.open(place.host, place.port, place.secure, "/user/api.php", "multipart/form-data; boundary=${EDGE_OF_FORM}", (head.len() + bytes + tail.len()).to_u32())?
+    defer u.close()
+    let words: Vec<u8> = []
+    words.push_str(head)
+    u.write(words)?
+    let at: u64 = 0
+    while at < bytes {
+        let part = read_part(file, at, std.num.min(bytes - at, 262_144))?
+        // It got shorter meanwhile.
+        if part.len() == 0 { fail win.Error { what: "read the clip", hr: 0 } }
+        u.write(part)?
+        at += part.len()
+        if !progress(at * 100 / bytes) { fail win.Error { what: "make a link", hr: STOPPED } }
+    }
+    let words: Vec<u8> = []
+    words.push_str(tail)
+    u.write(words)?
+    if link_in(u.finish()?) is .Some(link) { link } else { fail win.Error { what: "make a link", hr: 200 } }
+}
+
+/// Makes links until the window closes.
+pub fn send(d: Desk) needs { win.Os, std.Unsafe, std.sys.Fs } {
+    // The game comes first.
+    let _ = win.Api.thread_priority(win.Api.current_thread(), -2)
+    loop {
+        let (path, quit) = d.inbox.with { mut i => (std.mem.take(mut i.linking), i.quit) }
+        if quit { return }
+        if path.len() == 0 { let _ = win.Api.wait(d.send, 60_000); continue }
+        let done = try {
+            let url = link_to(catbox(), path, { n => d.inbox.with { mut i => i.sent = n; !i.quit && !i.unlink } })?
+            Done.Linked { url, hint: hint_for(codec_of(path)) }
+        } catch {
+            win.Error { hr: 0, .. } | std.sys.IoError { .. } => .Unlinked("The clip cannot be read, so there is no link")
+            win.Error { hr, .. } => .Unlinked(trouble(hr))
+        }
+        let slot = Option<Done>.Some(move done)
+        d.inbox.with { mut i => if std.mem.take(mut slot) is .Some(r) { i.done.push(move r) } }
+    }
+}
+
+/// What to say of a link to a clip that some cannot play.
+priv fn hint_for(codec: Option<clip.Codec>) -> str {
+    if codec is .Some(c) { if c != .H264 { return " It is in ${c.name()}, which some browsers and phones do not play." } }
+    ""
+}
+
+test "only a clip in a newer codec comes with a warning" {
+    assert hint_for(.None) == "" && hint_for(.Some(.H264)) == "" && hint_for(.Some(.Av1)).contains("AV1") && hint_for(.Some(.Hevc)).contains("HEVC")
+}
+
+test "whatever goes wrong is said in words" {
+    for hr in [1u32, 200, 412, 413, 429, 500, 12002, 12007, 12029, 12030, 12152, 12175] { assert trouble(hr).ends_with(".") && trouble(hr).len() < 130 }
+    assert trouble(12029).contains("reached") && trouble(413).contains("large") && trouble(500) == trouble(200)
+    assert too_large(MOST_SENT + 1).starts_with("This one has 201 MB")
+}
+
+test "a form says nothing about the clip but its kind" {
+    let (head, tail) = form("mp4")
+    assert head.ends_with("filename=\"clip.mp4\"\r\nContent-Type: video/mp4\r\n\r\n") && head.starts_with("--${EDGE_OF_FORM}\r\n")
+    assert tail == "\r\n--${EDGE_OF_FORM}--\r\n"
+}
+
+test "only a link to a clip is copied" {
+    assert link_in(" https://files.catbox.moe/abc123.mp4\n") == .Some("https://files.catbox.moe/abc123.mp4")
+    for no in ["No files given.", "", "https://files.catbox.moe/", "https://a b.moe/x.mp4", "http://files.catbox.moe/abc123.mp4", "https://catbox.moe/abc123.mp4", "https://files.catbox.moe.evil.com/abc123.mp4",
+        "https://files.catbox.moe/abc123.mp4 more", "https://files.catbox.moe/abc123.mp4\nhttps://files.catbox.moe/b.mp4", "https://files.catbox.moe/<b>abc</b>", "<html>https://files.catbox.moe/abc123.mp4</html>"] { assert link_in(no).is_none() }
+}

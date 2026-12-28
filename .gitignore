@@ -1,0 +1,5 @@
+.blood/
+out/
+dist/
+reports/
+__pycache__/

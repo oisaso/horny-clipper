@@ -1,0 +1,168 @@
+/// The save task: writes clips from the ring and takes screenshots, one request at a time.
+namespace recorder
+
+pub struct SaveError { pub why: str }
+
+pub fn save_task(s: Shared) needs { win.Os, std.Unsafe, std.sys.Fs } {
+    let _ = win.Api.co_initialize(0, 0)
+    // Behind the recording, and level with other programs.
+    let _ = win.Api.thread_priority(win.Api.current_thread(), -2)
+    while !quitting(s) {
+        let _ = win.Api.wait(s.wake, 1000)
+        for r in s.control.with({ mut c => c.saving = c.requests.len() > 0; std.mem.take(mut c.requests) }) {
+            let id = match r { .Clip { id, .. } => id, .Screenshot(id) => id }
+            let saved = try {
+                match r {
+                    .Clip { seconds, at, .. } => save_clip(s, seconds, at)?
+                    .Screenshot(_) => save_screenshot(s)?
+                }
+            } catch {
+                SaveError { why } => { s.page.set_text(.Error, why); "" }
+                win.Error { what, hr } => { s.page.set_text(.Error, "Could not ${win.Error { what, hr }.text()}"); "" }
+                image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => { s.page.set_text(.Error, "Could not make a PNG"); "" }
+                std.sys.IoError { .. } => { s.page.set_text(.Error, "Could not write to ${folder(s)}"); "" }
+            }
+            if saved.len() > 0 { announce(s, saved, if std.text.ascii_lower_str(saved).ends_with(".png") { .Screenshot } else { .Clip }) }
+            // The result goes first: whoever waits looks at the request number.
+            s.page.set(.Result, if saved.len() > 0 { win.RESULT_SAVED } else { win.RESULT_FAILED })
+            s.page.set(.Request, id)
+        }
+        s.control.with { mut c => c.saving = false }
+    }
+}
+
+/// Where clips go.
+pub fn folder(s: Shared) -> str needs { win.Os, std.Unsafe } {
+    let chosen = s.control.with { mut c => c.settings.folder.clone() }
+    if chosen.len() > 0 { chosen } else { win.clips_folder() }
+}
+
+/// A new file's path: `folder\Game\Game 2026-12-22 21.03.11.mp4`.
+priv fn new_path(s: Shared, ending: str) -> str needs { win.Os, std.Unsafe, std.sys.Fs } fails { std.sys.IoError } {
+    path_for(folder(s), s.control.with({ mut c => c.source.clone() }), win.time_stamp(), ending)?
+}
+
+/// The same for something of another time. Makes the folder too.
+pub fn path_for(root: str, source: str, stamp: str, ending: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let name = clip.file_name(source)
+    let dir = "${root}\\${name}"
+    std.sys.Fs.make_dir_all(dir)?
+    let base = "${dir}\\${name} ${stamp}"
+    let path = "${base}${ending}"
+    let n: u64 = 2
+    while std.sys.Fs.exists(path)? { path = "${base} (${n})${ending}"; n += 1 }
+    path
+}
+
+/// Copies what `movie` needs from a track, starting with block `first`.
+priv fn chunks(t: clip.Track, first: u64) -> Vec<clip.Chunk> {
+    let out: Vec<clip.Chunk> = []
+    for i in first - t.first..t.blocks.len() {
+        if t.blocks.get(i) is .Some(b) { out.push(clip.Chunk { start: b.start, samples: b.samples.clone(), bytes: b.data.len(), block: t.first + i }) }
+    }
+    out
+}
+
+/// Writes the last `seconds` before `at`, which `Ring.keep` was told to keep. The recording goes on
+/// meanwhile: blocks are copied out of the ring one at a time.
+priv fn save_clip(s: Shared, seconds: u32, at: i64) -> str needs { win.Os, std.Unsafe, std.sys.Fs } fails { SaveError, std.sys.IoError } {
+    // The moment the button was pressed is still being encoded.
+    let tries: u32 = 0
+    while tries < 40 && !s.ring.with({ mut r => r.reached(at) }) { win.Api.sleep(25); tries += 1 }
+
+    let (marks, place, game) = s.control.with { mut c =>
+        // The game says something at least every half minute while it is played.
+        (c.marks.clone(), if c.source != "Desktop" && at - c.heard < 60 * clip.SECOND { c.place.clone() } else { "" }, c.source != "Desktop")
+    }
+    let movie = s.ring.with { mut r =>
+        let from = at - seconds.to_i64() * clip.SECOND
+        let (video, audio) = r.covering(from)
+        let m = clip.Movie { from, to: at, blur: .Some(if game { r.format.blur } else { 0 }) }
+        if r.video.blocks.front() is .Some(b) { m.from = std.num.max(from, b.start) }
+        let config = r.format.codec.config(r.format.params)
+        m.streams.push(clip.Stream { media: .Video, width: r.format.width, height: r.format.height, codec: r.format.codec, config, chunks: chunks(r.video, video) })
+        if !r.audio.blocks.is_empty() { m.streams.push(clip.Stream { media: .Audio, config: win.AAC_CONFIG.to_vec(), chunks: chunks(r.audio, audio) }) }
+        move m
+    }
+    movie.marks = move marks
+    movie.place = move place
+    let from = movie.from
+    let done = try { Result<str, str>.Ok(write_clip(s, (move movie).cut(from, at))?) } catch {
+        SaveError { why } => .Err(why)
+        std.sys.IoError { .. } => .Err("Could not write to ${folder(s)}. Is the disk full?")
+    }
+    s.ring.with { mut r => r.written() }
+    match move done { .Ok(path) => path, .Err(why) => fail SaveError { why } }
+}
+
+priv fn write_clip(s: Shared, movie: clip.Movie) -> str needs { win.Os, std.Unsafe, std.sys.Fs } fails { SaveError, std.sys.IoError } {
+    if movie.to <= movie.from || movie.streams[0].chunks.len() == 0 || movie.streams[0].config.len() == 0 { fail SaveError { why: "Nothing has been recorded yet" } }
+    // A stream with nothing in this clip's time would be an empty track.
+    let m = movie.clone()
+    if m.streams.len() > 1 { if m.streams[1].chunks.len() == 0 { m.streams.truncate(1) } }
+    let order = m.order()
+    let path = new_path(s, ".mp4")?
+    // Under another name until it is whole, so the library never shows half a clip.
+    let part = "${path}.part"
+    let failed = try { write_file(s, m, order, part)?; Option<SaveError>.None } catch {
+        SaveError { why } => .Some(SaveError { why })
+        std.sys.IoError { .. } => .Some(SaveError { why: "Could not write to ${folder(s)}. Is the disk full?" })
+    }
+    if move failed is .Some(e) {
+        let _ = try { std.sys.Fs.remove(part)?; true } catch { std.sys.IoError { .. } => false }
+        fail e
+    }
+    std.sys.Fs.rename(part, path)?
+    path
+}
+
+priv fn write_file(s: Shared, m: clip.Movie, order: Vec<clip.Place>, part: str) needs { win.Os, std.Unsafe, std.sys.Fs } fails { SaveError, std.sys.IoError } {
+    let file = std.sys.Fs.open(part, .Truncate)?
+    defer std.sys.Fs.close_quiet(move file)
+    std.sys.Fs.write_all(file, m.header(order))?
+    let bytes: Vec<u8> = []
+    for p in order {
+        let c = m.streams[p.stream].chunks[p.chunk]
+        bytes.clear()
+        // Each track named on its own: choosing one in an expression would copy all of it.
+        let there = if c.silent { bytes = clip.silence(c.samples.len()); true } else if p.stream == 0 { s.ring.with { mut r => copy_block(r.video, c, mut bytes) } } else { s.ring.with { mut r => copy_block(r.audio, c, mut bytes) } }
+        if !there { fail SaveError { why: "The recording restarted while the clip was being saved" } }
+        std.sys.Fs.write_all(file, bytes)?
+        // The game may need the disk too, and nobody waits for this.
+        if p.stream == 0 { win.Api.sleep(3) }
+    }
+}
+
+/// Copies a chunk's bytes out of the block it came from.
+priv fn copy_block(t: clip.Track, c: clip.Chunk, mut out: Vec<u8>) -> bool {
+    if c.block < t.first { return false }
+    if t.blocks.get(c.block - t.first) is .Some(b) {
+        if b.data.len() < c.offset + c.bytes { return false }
+        out.push_bytes(b.data[c.offset..c.offset + c.bytes])
+        return true
+    }
+    false
+}
+
+/// Takes a picture of what is being recorded, at its own size and without the pointer.
+priv fn save_screenshot(s: Shared) -> str needs { win.Os, std.Unsafe, std.sys.Fs } fails { SaveError, win.Error, image.Error, std.sys.IoError } {
+    // The recording's own device: drivers keep a little of every device ever opened.
+    let (target, own) = s.control.with { mut c => (c.target, if c.gpu is .Some(g) { Option<win.Gpu>.Some(g.share()) } else { Option<win.Gpu>.None }) }
+    let gpu = if own is .Some(g) { g } else { win.Gpu.open()? }
+    defer gpu.close()
+    let source = win.Source.open(gpu, target, 60, false)?
+    defer source.close()
+    for _ in 0..200 {
+        if source.latest() is .Some(f) {
+            let pixels = try { Result<Vec<u8>, win.Error>.Ok(gpu.read_pixels(f.texture, f.w, f.h)?) } catch { win.Error { what, hr } => .Err(win.Error { what, hr }) }
+            f.close()
+            let rgba = match move pixels { .Ok(p) => p, .Err(e) => fail e }
+            let png = image.png_encode(image.Image { w: f.w, h: f.h, pixels: rgba })?
+            let path = new_path(s, ".png")?
+            std.sys.Fs.write(path, png)?
+            return path
+        }
+        win.Api.sleep(10)
+    }
+    fail SaveError { why: "The screen gave no picture" }
+}

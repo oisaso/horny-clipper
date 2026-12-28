@@ -1,0 +1,204 @@
+/// Slow work, done away from the window so it never stutters: reading folders, trimming and
+/// updates in one task, thumbnails in a few more, links and blur in one each, so a picture never waits for all the others.
+namespace library
+
+pub enum Job {
+    Scan { folder: str }
+    View { path: str }
+    Trim { path: str, from: f64, to: f64 }
+    /// Look for an update; `asked` when the user wants to hear the answer.
+    Check { asked: bool }
+    Fetch { release: clip.Release }
+    /// See what the graphics card can record in, which takes a while.
+    Codecs
+    /// See which builds one can change to.
+    Builds
+    /// Makes a file the sound of an event, a picture the one behind the window, and mixes that with the colours.
+    Tune { event: u64, path: str }
+    Hang { path: str }
+    Wall { veil: Veil }
+    /// Copies clips from a dev build to the released Horny Clipper's.
+    ToStable { paths: Vec<str> }
+}
+
+pub enum Done {
+    /// What is in the folder, and whether it is there at all.
+    Items { items: Vec<Item>, folder: str, there: bool }
+    Thumb { path: str, picture: Option<win.Picture> }
+    View { path: str, picture: win.Picture }
+    Trimmed { path: str }
+    Checked { release: Option<clip.Release>, asked: bool }
+    Fetched { package: str }
+    Codecs { found: Vec<clip.Codec> }
+    Builds { stable: Option<clip.Release>, found: Vec<Build> }
+    NoBuilds { why: str }
+    /// How many were copied, and how many of them were there already.
+    ToStable { copied: u64, there: u64, failed: u64 }
+    /// The link to a clip and what to know about it, or why there is none.
+    Linked { url: str, hint: str }
+    Unlinked { why: str }
+    /// A clip with motion blur and what it was made from, or why there is none.
+    Blurred { path: str, origin: str, level: u32 }
+    Unblurred { why: str }
+    /// The user's own sound or picture is kept, with its name, or why it is not.
+    Tuned { event: u64, name: str }
+    Hung { name: str }
+    Unmade { why: str }
+    Walled { picture: win.Picture }
+    NoWall { why: str }
+    Failed { why: str }
+}
+
+pub struct Inbox {
+    pub jobs: Vec<Job> = [], pub done: Vec<Done> = [], pub quit: bool = false, pub fetched: u64 = 0
+    /// The files whose thumbnails are missing, most wanted first, and those being made.
+    pub wanted: Vec<str> = [], pub busy: Vec<str> = []
+    /// The clip that wants a link, how much of it is sent, in percent, and whether it wants none any more.
+    pub linking: str = "", pub sent: u64 = 0, pub unlink: bool = false
+    /// The clip that wants blur, how much of it has some, in percent, and whether it wants none any more.
+    pub smearing: Option<Smear> = .None, pub smeared: u64 = 0, pub enough: bool = false
+    /// Whether a job writes a file now, and whether a clip gets its blur. The program does not end before that.
+    pub writing: bool = false, pub blurring: bool = false
+}
+
+/// `wake` is for the jobs, `look` for the thumbnails, `send` for the links and `smear` for the blur.
+pub struct Desk { pub inbox: std.sync.Mutex<Inbox>, pub wake: u64, pub look: u64, pub send: u64, pub smear: u64 }
+
+/// How many thumbnails are made at a time.
+pub const PAINTERS: u64 = 2
+
+pub fn Desk.add(d: Desk, move job: Job) needs { win.Os } {
+    d.inbox.with { mut i => i.jobs.push(job.clone()) }
+    let _ = win.Api.set_event(d.wake)
+}
+
+/// Wants these thumbnails, and no longer the ones wanted before.
+pub fn Desk.want(d: Desk, paths: Vec<str>) needs { win.Os } {
+    d.inbox.with { mut i =>
+        i.wanted = []
+        for p in paths {
+            let busy = false
+            for b in i.busy { if b == p { busy = true } }
+            if !busy { i.wanted.push(p.clone()) }
+        }
+    }
+    let _ = win.Api.set_event(d.look)
+}
+
+/// Wants a link to this clip.
+pub fn Desk.link(d: Desk, path: str) needs { win.Os } {
+    d.inbox.with { mut i => i.linking = path.clone(); i.sent = 0; i.unlink = false }
+    let _ = win.Api.set_event(d.send)
+}
+
+/// Wants this clip with that much blur.
+pub fn Desk.blur(d: Desk, move want: Smear) needs { win.Os } {
+    let slot = Option<Smear>.Some(move want)
+    d.inbox.with { mut i => i.smearing = std.mem.take(mut slot); i.smeared = 0; i.enough = false }
+    let _ = win.Api.set_event(d.smear)
+}
+
+pub fn Desk.quit(d: Desk) needs { win.Os } {
+    d.inbox.with { mut i => i.quit = true }
+    let _ = win.Api.set_event(d.wake)
+    let _ = win.Api.set_event(d.look)
+    let _ = win.Api.set_event(d.send)
+    let _ = win.Api.set_event(d.smear)
+}
+
+/// Makes thumbnails until the window closes.
+pub fn paint(d: Desk) needs { win.Os, std.Unsafe } {
+    let _ = win.Api.co_initialize(0, 2)
+    // A new clip gets its picture while the game goes on.
+    let _ = win.Api.thread_priority(win.Api.current_thread(), -2)
+    loop {
+        let (next, quit) = d.inbox.with { mut i =>
+            let next = Option<str>.None
+            if i.wanted.len() > 0 {
+                let path = i.wanted[0].clone()
+                i.wanted = i.wanted[1..i.wanted.len()].to_vec()
+                i.busy.push(path.clone())
+                next = .Some(path)
+            }
+            (next, i.quit)
+        }
+        // The event wakes one task, which wakes the next.
+        if quit { let _ = win.Api.set_event(d.look); return }
+        let .Some(path) = next else { let _ = win.Api.wait(d.look, 60_000); continue }
+        let _ = win.Api.set_event(d.look)
+        let picture = Option<win.Picture>.None
+        // Windows gives up on some when it is busy with others, and makes them the next time.
+        for tries in 0..5u32 {
+            picture = try { .Some(win.thumbnail(path, 480, 270)?) } catch { win.Error { .. } => .None }
+            if picture.is_some() || d.inbox.with({ mut i => i.quit }) { break }
+            win.Api.sleep(150 * (tries + 1))
+        }
+        let slot = Option<Done>.Some(.Thumb { path: path.clone(), picture })
+        d.inbox.with { mut i =>
+            i.busy = [b.clone() for b in i.busy if b != path]
+            if std.mem.take(mut slot) is .Some(r) { i.done.push(move r) }
+        }
+    }
+}
+
+/// Does the jobs until the window closes.
+pub fn work(d: Desk) needs { win.Os, std.Unsafe, std.sys.Fs } {
+    let _ = win.Api.co_initialize(0, 2)
+    // The game comes first.
+    let _ = win.Api.thread_priority(win.Api.current_thread(), -2)
+    let known: Vec<Item> = []
+    loop {
+        let (jobs, quit) = d.inbox.with { mut i => (std.mem.take(mut i.jobs), i.quit) }
+        if quit { return }
+        if jobs.len() == 0 { let _ = win.Api.wait(d.wake, 60_000); continue }
+        for j in move jobs {
+            let writes = j.writes()
+            if d.inbox.with({ mut i => i.writing = writes && !i.quit; i.quit }) { return }
+            let result = run_job(d, mut known, move j)
+            let slot = Option<Done>.Some(move result)
+            d.inbox.with { mut i => i.writing = false; if std.mem.take(mut slot) is .Some(r) { i.done.push(move r) } }
+        }
+    }
+}
+
+/// Whether it leaves a file behind, which must not be half of one.
+priv fn Job.writes(j: Job) -> bool { match j { .Trim { .. } | .Fetch { .. } | .ToStable { .. } | .Tune { .. } | .Hang { .. } => true, _ => false } }
+
+priv fn run_job(d: Desk, mut known: Vec<Item>, move job: Job) -> Done needs { win.Os, std.Unsafe, std.sys.Fs } {
+    match move job {
+        .Scan(folder) => { known = scan(folder, known); .Items { items: known.clone(), folder: folder.clone(), there: try { std.sys.Fs.exists(folder)? } catch { std.sys.IoError { .. } => false } } }
+        .View(path) => {
+            let shown = try {
+                let i = image.decode(std.sys.Fs.read(path)?, image.Caps {})?
+                Option<win.Picture>.Some(win.Picture { w: i.w, h: i.h, rgba: i.pixels })
+            } catch { std.sys.IoError { .. } | image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => .None }
+            match move shown { .Some(picture) => .View { path, picture }, .None => .Failed("This picture cannot be opened") }
+        }
+        .Trim { path, from, to } => try { Done.Trimmed(trim(path, from, to)?) } catch { TrimError { why } => .Failed(why) }
+        .Check(asked) => try { Done.Checked { release: check()?, asked } } catch {
+            win.Error { what, .. } => if asked { .Failed("Could not ${what}") } else { .Checked { release: .None, asked } }
+        }
+        .ToStable(paths) => {
+            let to = win.stable_clips_folder()
+            let (copied, there, failed) = (0u64, 0u64, 0u64)
+            for p in paths {
+                match to_stable(p, to) { .Copied => copied += 1, .There => there += 1, .Failed => failed += 1 }
+            }
+            .ToStable { copied, there, failed }
+        }
+        .Tune { event, path } => make_tune(event, path)
+        .Hang(path) => keep_picture(path)
+        .Wall(veil) => make_wall(veil)
+        .Codecs => .Codecs(win.encodable())
+        .Builds => try { let (stable, found) = list_builds()?; Done.Builds { stable, found } } catch { win.Error { what, .. } => .NoBuilds("Could not ${what}") }
+        .Fetch(release) => try {
+            Done.Fetched(fetch(release, { n => note(d, n) })?)
+        } catch {
+            win.Error { what, .. } => .Failed("Could not ${what}")
+            std.sys.IoError { .. } => .Failed("Could not save the update")
+        }
+    }
+}
+
+/// Records how much of an update has arrived. False when it is time to stop.
+priv fn note(d: Desk, n: u64) -> bool { d.inbox.with { mut i => i.fetched = n; !i.quit } }

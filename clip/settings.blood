@@ -1,0 +1,447 @@
+/// What the user chose, kept as JSON in `%APPDATA%\Horny Clipper\settings.json`.
+namespace clip
+
+@derive(std.Json, Eq)
+pub struct Settings {
+    /// How much history to hold: the longest clip.
+    pub seconds: u32 = 120
+    /// Low, Medium and High are 0 to 2; 3 is `Custom`, made of the three below.
+    pub quality: u32 = 2
+    /// Lines of video, or 0 for the display's own size.
+    pub height: u32 = 1080
+    pub fps: u32 = 60
+    /// Megabits per second at most, or 0 to work it out; still pictures use far less.
+    pub mbps: u32 = 15
+    /// Motion blur: none, light, medium or strong.
+    pub blur: u32 = 0
+    /// What it was when clips began to say it themselves: the older ones have that much.
+    pub old_blur: u32 = 0
+    pub hevc: bool = false
+    /// Versions before AV1 read only `hevc`, so with this they record H.264.
+    pub av1: bool = false
+    pub sound: bool = true
+    pub microphone: bool = false
+    /// Which microphone, as Windows identifies it; empty is Windows' default.
+    pub microphone_id: str = ""
+    /// 0 follows the active window; otherwise a display, counting from 1.
+    pub display: u32 = 0
+    /// Where clips go; empty is `Videos\Horny Clipper`.
+    pub folder: str = ""
+    pub hotkeys: Vec<Hotkey> = first_hotkeys()
+    /// The sounds when something is saved, and how loud they are, in percent.
+    pub clip_sound: bool = true
+    pub clip_volume: u32 = 50
+    pub screenshot_sound: bool = true
+    pub screenshot_volume: u32 = 75
+    /// Which of `TUNES` is heard for each of `EVENTS`, or `OWN_TUNE`, and the names of the user's own files.
+    pub tunes: Vec<u32> = [0, 10, 7, 8, 9]
+    pub own_sounds: Vec<str> = ["", "", "", "", ""]
+    /// The name of the picture behind the window, which is kept beside this file, and how much of it is seen, in
+    /// percent. None when there is no name.
+    pub picture: str = ""
+    pub picture_shown: u32 = 100
+    /// Up to 0.1.2, one switch for both sounds. `read` carries it over.
+    pub chime: bool = true
+    pub autostart: bool = true
+    /// Offer builds that are not released yet.
+    pub builds: bool = false
+    /// Ask games that can tell when the player kills, helps or dies, and mark it in clips.
+    /// Up to 0.1.2 there was a switch for it. It is off now, and `read` keeps it so.
+    pub marks: bool = false
+    /// Show the clips when a game is closed that some were saved from.
+    pub open_after: bool = true
+    /// Whether the user chose that: the first time, the clips ask. Up to 0.1.9 it was off unless turned
+    /// on, so `read` turns it on for whoever never chose.
+    pub open_after_asked: bool = false
+    /// A notification when a clip, recording or screenshot of the desktop is saved, which opens it when
+    /// clicked. Off until the user turns it on.
+    pub notify: bool = false
+    /// Whether the user chose that. Until then the window asks when one of them opens it.
+    pub notify_asked: bool = false
+    /// How loud the library plays clips, in percent.
+    pub player_volume: u32 = 100
+    /// Written since black and white is the first look.
+    pub monochrome: bool = true
+    /// Which marks the library shows under a clip.
+    pub show_own: bool = true
+    pub show_kills: bool = true
+    pub show_assists: bool = true
+    pub show_deaths: bool = true
+    pub appearance: Appearance = Appearance {}
+    /// The paths of the favorite clips, oldest first.
+    pub favorites: Vec<str> = []
+}
+
+/// How many favorites are kept.
+pub const MOST_FAVORITES: u64 = 4096
+
+/// The favorites a file may name: whole paths, each once, and no more than there is room for.
+priv fn sane_favorites(all: Vec<str>) -> Vec<str> {
+    let seen = Set.new<str>()
+    let out: Vec<str> = []
+    for f in all {
+        let p = f.trim()
+        // `C:\` and something after it, or `\\server`.
+        let whole = p.len() > 3 && (p.byte(1) == ':' && p.byte(2) == '\\' || p.starts_with("\\\\"))
+        if !whole || out.len() >= MOST_FAVORITES { continue }
+        if seen.insert(p.clone()) { out.push(p.clone()) }
+    }
+    out
+}
+
+/// `text`, an object, without the member `key` and its value. The same when there is none.
+priv fn without(text: str, key: str) -> str {
+    let depth: u64 = 0
+    // Where the last member began, with the comma before it, and whether it is the one.
+    let start: u64 = 0
+    let mine = false
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        if c == '"' {
+            let from = i + 1
+            i = from
+            while i < text.len() && text.byte(i) != '"' { i += if text.byte(i) == '\\' { 2 } else { 1 } }
+            if i >= text.len() { return text.clone() }
+            if depth == 1 && !mine && text[from..i] == key {
+                let j = i + 1
+                while j < text.len() && (text.byte(j) == ' ' || text.byte(j) == '\n' || text.byte(j) == '\r' || text.byte(j) == '\t') { j += 1 }
+                if j < text.len() && text.byte(j) == ':' { mine = true }
+            }
+        } else if c == '{' || c == '[' { depth += 1; if depth == 1 { start = i + 1 } }
+        else if c == '}' || c == ']' || c == ',' {
+            if depth == 1 && mine {
+                // The first member takes the comma after it along, the others the one before.
+                let first = text.byte(start) != ','
+                let end = if c == ',' && first { i + 1 } else { i }
+                return "${text[0..start]}${text[end..text.len()]}"
+            }
+            if depth == 1 && c == ',' { start = i }
+            if c != ',' { if depth == 0 { return text.clone() }; depth -= 1 }
+        }
+        i += 1
+    }
+    text.clone()
+}
+
+/// Whether the library shows such marks.
+pub fn Settings.shows(s: Settings, what: What) -> bool {
+    match what { .Own => s.show_own, .Kill | .Headshot => s.show_kills, .Assist => s.show_assists, .Death => s.show_deaths }
+}
+
+/// Shows such marks, or not.
+pub fn Settings.toggle_shown(mut s: Settings, what: What) {
+    match what {
+        .Own => s.show_own = !s.show_own
+        .Kill | .Headshot => s.show_kills = !s.show_kills
+        .Assist => s.show_assists = !s.show_assists
+        .Death => s.show_deaths = !s.show_deaths
+    }
+}
+
+/// Settings that go well together, for those who would rather not choose each. They follow the
+/// display: High is its own size, so it is never more than the display shows, nor less.
+@derive(Copy, Eq) pub enum Preset { Low, Medium, High, Custom }
+
+/// How sharp each preset is: megabits per second for H.264 at 1080p and 60 fps. The others follow.
+priv const LOW: f64 = 14.0
+priv const MEDIUM: f64 = 15.0
+priv const HIGH: f64 = 32.0
+
+/// What the encoder is asked for.
+@derive(Copy, Eq) pub struct Video { pub width: u32, pub height: u32, pub fps: u32, pub mbps: u32, pub codec: Codec }
+
+pub fn Settings.preset(s: Settings) -> Preset {
+    match s.quality { 0 => .Low, 1 => .Medium, 2 => .High, _ => .Custom }
+}
+
+pub fn Settings.codec(s: Settings) -> Codec {
+    if s.av1 { .Av1 } else if s.hevc { .Hevc } else { .H264 }
+}
+
+pub fn Settings.set_codec(mut s: Settings, c: Codec) {
+    s.hevc = c == .Hevc
+    s.av1 = c == .Av1
+}
+
+/// Changes to a preset. `Custom` starts from what the preset was on this display, with the
+/// bitrate still worked out.
+pub fn Settings.use_preset(mut s: Settings, preset: Preset, display_h: u32) {
+    if preset == .Custom && s.preset() != .Custom {
+        let (lines, fps, _) = s.plan(display_h)
+        s.height = lines
+        s.fps = fps
+        s.mbps = 0
+    }
+    s.quality = match preset { .Low => 0, .Medium => 1, .High => 2, .Custom => 3 }
+}
+
+/// Lines (0 for the display's own), frames per second, and how sharp.
+priv fn Settings.plan(s: Settings, display_h: u32) -> (u32, u32, f64) {
+    match s.preset() {
+        .Low => (720, 60, LOW)
+        .Medium => (if display_h >= 2160 { 1440 } else { 1080 }, 60, MEDIUM)
+        .High => (0, 60, HIGH)
+        .Custom => (s.height, s.fps, HIGH)
+    }
+}
+
+/// What to record on a display of this size.
+pub fn Settings.video(s: Settings, display_w: u32, display_h: u32) -> Video {
+    let (lines, fps, sharp) = s.plan(display_h)
+    let (width, height) = fit(lines, display_w, display_h)
+    let codec = s.codec()
+    let mbps = if s.preset() == .Custom && s.mbps > 0 { s.mbps } else { bitrate(width, height, fps, codec, sharp) }
+    Video { width, height, fps, mbps, codec }
+}
+
+/// Megabits per second for a picture this large. Twice the pixels need less than twice the bits:
+/// more of them are alike. HEVC and AV1 need less for the same picture.
+pub fn bitrate(w: u32, h: u32, fps: u32, codec: Codec, sharp: f64) -> u32 {
+    let pixels = w.to_f64() * h.to_f64() * fps.to_f64() / (1920.0 * 1080.0 * 60.0)
+    let saving = match codec { .H264 => 1.0, .Hevc => 0.65, .Av1 => 0.55 }
+    std.num.clamp((sharp * pixels.pow(0.75) * saving).round().to_u32(), 2, 150)
+}
+
+/// A colour that is none must not cost the hotkeys: without what cannot be read, the looks first, then
+/// the favorites, and only then all of it.
+priv fn decoded(text: str) -> Settings {
+    if tried(text) is .Some(s) { return move s }
+    let plain = without(text, "appearance")
+    if tried(plain) is .Some(s) { return move s }
+    if tried(without(plain, "favorites")) is .Some(s) { return move s }
+    if tried(without(text, "favorites")) is .Some(s) { return move s }
+    Settings {}
+}
+
+priv fn tried(text: str) -> Option<Settings> { try { .Some(std.json.decode<Settings>(text)?) } catch { std.json.Bad { .. } => .None } }
+
+/// Settings from `text`, with sane values whatever the file says.
+pub fn Settings.read(text: str) -> Settings {
+    let s = decoded(text)
+    s.appearance = s.appearance.sane()
+    // 0.1.2 wrote its red first look into every file. Black and white took its place, so there it
+    // was not a choice; a file of this version says so, and red in it is one.
+    if !text.contains("\"monochrome\":") && s.appearance == OLD_LOOK { s.appearance = Appearance {} }
+    s.monochrome = true
+    s.marks = false
+    s.favorites = sane_favorites(s.favorites)
+    // Before presets followed the display they were kept as their numbers, all H.264. Medium was where
+    // everyone started, but the file cannot tell that from a choice, so it stays Medium. Those
+    // versions wrote every field, so a file without them was never theirs.
+    if !text.contains("\"quality\":") && text.contains("\"mbps\":") {
+        s.quality = 3
+        for p in OLD_PRESETS { if !s.hevc && s.height == p.1 && s.fps == p.2 && s.mbps == p.3 { s.quality = p.0 } }
+    }
+    s.quality = std.num.min(s.quality, 3)
+    s.seconds = std.num.clamp(s.seconds, 10, 600)
+    s.fps = std.num.clamp(s.fps, 15, 120)
+    s.blur = std.num.min(s.blur, 3)
+    s.old_blur = if text.contains("\"old_blur\":") { std.num.min(s.old_blur, 3) } else { s.blur }
+    if s.mbps > 0 { s.mbps = std.num.clamp(s.mbps, 2, 150) }
+    if s.height > 0 { s.height = std.num.clamp(s.height, 360, 2160) }
+    s.clip_volume = std.num.min(s.clip_volume, 100)
+    s.screenshot_volume = std.num.min(s.screenshot_volume, 100)
+    s.player_volume = std.num.min(s.player_volume, 100)
+    s.picture_shown = std.num.min(s.picture_shown, 100)
+    s.own_sounds = [if i < s.own_sounds.len() { s.own_sounds[i].clone() } else { "" } for i in 0..EVENTS.len()]
+    s.tunes = [s.tune(i) for i in 0..EVENTS.len()]
+    if !s.chime { s.clip_sound = false; s.screenshot_sound = false; s.chime = true }
+    if !s.open_after_asked { s.open_after = true }
+    move s
+}
+
+/// Which sound an event has. The one it had at first when the file names none.
+pub fn Settings.tune(s: Settings, event: u64) -> u32 {
+    let first = FIRST_TUNES[std.num.min(event, FIRST_TUNES.len() - 1)]
+    if event >= s.tunes.len() { return first }
+    let n = s.tunes[event]
+    if n < TUNES.len().to_u32() || n == OWN_TUNE && event < s.own_sounds.len() && s.own_sounds[event].len() > 0 { n } else { first }
+}
+
+/// How 0.1.2 looked before anything was picked.
+priv const OLD_LOOK: Appearance = Appearance { theme: 0, custom: false, accent: 0xd61f2c, halo: 0xe8202e, background: 0x0b0708, surface: 0x1b1113, text: 0xf6efec, muted: 0xb9a8a4, card_size: 1, halo_strength: 1 }
+
+/// Low, Medium and High up to 0.1.3 as lines, frames per second and megabits per second, and the
+/// preset each is now.
+priv const OLD_PRESETS: [(u32, u32, u32, u32); 3] = [(0, 720, 60, 8), (1, 1080, 60, 15), (2, 1440, 60, 30)]
+
+/// The encoded size for a display: `lines` at the display's shape, never larger than it.
+priv fn fit(lines: u32, display_w: u32, display_h: u32) -> (u32, u32) {
+    if display_w < 2 || display_h < 2 { return fit(lines, 1920, 1080) }
+    if lines == 0 || lines >= display_h { return (display_w & 0xffff_fffe, display_h & 0xffff_fffe) }
+    let w = (display_w.to_u64() * lines.to_u64() / display_h.to_u64()).to_u32()
+    ((w + 1) & 0xffff_fffe, lines & 0xffff_fffe)
+}
+
+/// What a clip takes in a busy game, in megabytes, with sound. Encoders spend all they are given,
+/// whatever the resolution, frame rate or format; only small pictures cannot use a high quality.
+/// `CEILING`, in thousandths of a bit for each pixel, was measured with NVIDIA's encoder.
+pub fn Settings.megabytes(s: Settings, seconds: u32, display_w: u32, display_h: u32) -> u64 {
+    let v = s.video(display_w, display_h)
+    let most = v.width.to_u64() * v.height.to_u64() * v.fps.to_u64() * CEILING / 1_000_000
+    (std.num.min(v.mbps.to_u64() * 1000, most) + 192) * seconds.to_u64() / 8000
+}
+
+priv const CEILING: u64 = 2200
+
+test "settings keep defaults for missing fields and refuse silly ones" {
+    let s = Settings.read("{\"seconds\":60,\"fps\":1000}")
+    assert s.seconds == 60 && s.fps == 120 && s.mbps == 15 && s.clip_sound && s.screenshot_sound
+    assert Settings.read("not json") == Settings {}
+    assert Settings.read(std.json.encode(s)) == s
+}
+
+test "new installations start at High, the display's own size" {
+    let s = Settings {}
+    assert s.preset() == .High && s.codec() == .H264
+    assert s.video(2560, 1440) == Video { width: 2560, height: 1440, fps: 60, mbps: 49, codec: .H264 }
+    assert s.video(1920, 1080).mbps == 32 && s.video(3840, 2160).mbps == 91
+    s.use_preset(.Medium, 2160)
+    assert s.video(3840, 2160).height == 1440 && s.video(2560, 1440).height == 1080 && s.video(1920, 1080).height == 1080
+    s.use_preset(.Low, 1080)
+    assert s.video(1920, 1080) == Video { width: 1280, height: 720, fps: 60, mbps: 8, codec: .H264 }
+}
+
+test "HEVC and AV1 need fewer bits for the same picture" {
+    let s = Settings {}
+    s.set_codec(.Hevc)
+    assert s.hevc && !s.av1 && s.video(2560, 1440).mbps == 32
+    s.set_codec(.Av1)
+    assert !s.hevc && s.av1 && s.codec() == .Av1 && s.video(2560, 1440).mbps == 27
+    assert Settings.read(std.json.encode(s)).codec() == .Av1
+}
+
+test "custom starts from the preset it was, and keeps what is chosen" {
+    let s = Settings {}
+    s.use_preset(.Custom, 1440)
+    assert s.preset() == .Custom && s.height == 0 && s.fps == 60 && s.mbps == 0
+    assert s.video(2560, 1440).mbps == 49
+    s.fps = 120
+    s.mbps = 50
+    s.height = 1080
+    assert s.video(2560, 1440) == Video { width: 1920, height: 1080, fps: 120, mbps: 50, codec: .H264 }
+    s.use_preset(.Custom, 1440)
+    assert s.fps == 120
+    assert Settings.read(std.json.encode(s)) == s
+}
+
+test "settings from before presets followed the display keep their choice" {
+    assert Settings.read("{\"height\":720,\"mbps\":8}").preset() == .Low
+    assert Settings.read("{\"height\":1080,\"fps\":60,\"mbps\":15}").preset() == .Medium
+    assert Settings.read("{\"seconds\":60}").preset() == .High
+    let s = Settings.read("{\"height\":1440,\"mbps\":30,\"hevc\":true}")
+    assert s.preset() == .Custom && s.video(2560, 1440) == Video { width: 2560, height: 1440, fps: 60, mbps: 30, codec: .Hevc }
+    s.use_preset(.Medium, 1440)
+    assert Settings.read(std.json.encode(s)).preset() == .Medium
+}
+
+test "a clip's size follows the settings" {
+    let s = Settings { quality: 3, mbps: 20, height: 1080, fps: 60 }
+    assert s.megabytes(60, 2560, 1440) == 151
+    s.mbps = 80
+    s.height = 720
+    s.fps = 30
+    assert s.megabytes(60, 2560, 1440) == 457
+}
+
+test "marks are shown until they are turned off" {
+    let s = Settings.read("{}")
+    assert s.shows(.Own) && s.shows(.Headshot)
+    s.toggle_shown(.Kill)
+    let again = Settings.read(std.json.encode(s))
+    assert !again.shows(.Kill) && !again.shows(.Headshot) && again.shows(.Own) && again.shows(.Death)
+}
+
+test "sounds are kept, and what no file should say is mended" {
+    let s = Settings.read("{}")
+    assert s.tunes == FIRST_TUNES[..].to_vec() && s.own_sounds.len() == EVENTS.len() && s.picture == "" && s.picture_shown == 100
+    s.tunes[0] = 4
+    s.tunes[2] = OWN_TUNE
+    s.own_sounds[2] = "bruh.mp3"
+    let again = Settings.read(std.json.encode(s))
+    assert again.tunes == s.tunes && again.own_sounds == s.own_sounds
+    // An own sound without a file, one that is none, and too few of them.
+    let bad = Settings.read("{\"tunes\":[100,99],\"own_sounds\":[],\"picture_shown\":900}")
+    assert bad.tunes == FIRST_TUNES[..].to_vec() && bad.own_sounds.len() == EVENTS.len() && bad.picture_shown == 100
+}
+
+test "sounds that were off stay off" {
+    let s = Settings.read("{\"chime\":false,\"clip_volume\":900}")
+    assert !s.clip_sound && !s.screenshot_sound && s.clip_volume == 100
+    s.clip_sound = true
+    let again = Settings.read(std.json.encode(s))
+    assert again.clip_sound && !again.screenshot_sound
+}
+
+test "Horny Clipper opens after a game until the user says no, and remembers it" {
+    assert Settings.read("{\"open_after\":false}").open_after
+    let s = Settings.read("{}")
+    assert s.open_after && !s.open_after_asked && !s.notify && !s.notify_asked
+    s.open_after = false
+    s.open_after_asked = true
+    s.notify = true
+    s.notify_asked = true
+    let again = Settings.read(std.json.encode(s))
+    assert !again.open_after && again.open_after_asked && again.notify && again.notify_asked
+}
+
+test "sizes keep the display's shape" {
+    assert fit(1080, 2560, 1440) == (1920, 1080)
+    assert fit(1080, 3440, 1440) == (2580, 1080)
+    assert fit(0, 2560, 1440) == (2560, 1440)
+    assert fit(1440, 1920, 1080) == (1920, 1080)
+}
+
+test "settings from before there were themes are black and white" {
+    let s = Settings.read("{\"seconds\":60,\"quality\":1}")
+    assert s.appearance == Appearance {} && s.appearance.theme == FIRST && s.appearance.card_size == 1 && s.appearance.halo_strength == 0
+    assert s.favorites.len() == 0 && s.seconds == 60
+}
+
+test "the first look of 0.1.2 becomes black and white once, and a choice stays" {
+    let red = Settings {}
+    red.appearance = OLD_LOOK
+    let new = std.json.encode(red)
+    assert Settings.read(new).appearance == OLD_LOOK
+    let old = without(new, "monochrome")
+    assert Settings.read(old).appearance == Appearance {}
+    red.appearance.card_size = 2
+    assert Settings.read(without(std.json.encode(red), "monochrome")).appearance == red.appearance
+    assert !Settings.read("{\"marks\":true}").marks
+}
+
+test "looks come back as they were saved, with sane values" {
+    let s = Settings {}
+    s.appearance.use_theme(2)
+    s.appearance.card_size = 2
+    s.appearance.halo_strength = 2
+    assert Settings.read(std.json.encode(s)) == s
+    s.appearance.use_colours(s.appearance.colours().with(.Accent, 0x00ff88))
+    assert Settings.read(std.json.encode(s)) == s
+    let a = Settings.read("{\"appearance\":{\"theme\":700,\"accent\":4294967295,\"text\":16777216,\"card_size\":9,\"halo_strength\":9}}").appearance
+    assert a.theme == CUSTOM && a.custom && a.accent == 0xffffff && a.text == 0 && a.halo == 0xffffff && a.card_size == 2 && a.halo_strength == 2
+    // A theme has its own colours, whatever the file says beside it.
+    assert Settings.read("{\"appearance\":{\"theme\":2,\"accent\":1}}").appearance.accent == 0x4cb8ff
+}
+
+test "looks and favorites that cannot be read cost nothing else" {
+    for bad in ["\"red\"", "{\"accent\":-1}", "{\"accent\":\"#ff0000\",\"x\":[1,{\"y\":\"},\"}]}", "[1,2]"] {
+        for text in ["{\"seconds\":60,\"appearance\":${bad},\"fps\":30}", "{\"appearance\": ${bad}, \"seconds\":60,\"fps\":30}", "{\"seconds\":60,\"fps\":30,\"appearance\" :${bad}}"] {
+            let s = Settings.read(text)
+            assert s.appearance == Appearance {} && s.seconds == 60 && s.fps == 30
+        }
+    }
+    let s = Settings.read("{\"favorites\":7,\"seconds\":60,\"appearance\":{\"theme\":3}}")
+    assert s.seconds == 60 && s.favorites.len() == 0
+    assert without("{\"a\":1}", "b") == "{\"a\":1}" && without("{\"a\":1}", "a") == "{}" && without("{\"a\":{\"b\":1},\"b\":2}", "b") == "{\"a\":{\"b\":1}}"
+    assert without("]", "a") == "]" && without("{\"a", "a") == "{\"a"
+}
+
+test "favorites are whole paths, each once" {
+    let s = Settings.read("{\"favorites\":[\" C:\\\\V\\\\a.mp4 \",\"C:\\\\V\\\\a.mp4\",\"\",\"  \",\"a.mp4\",\"C:\\\\V\\\\b.png\",\"\\\\\\\\nas\\\\c.mp4\"]}")
+    assert s.favorites == ["C:\\V\\a.mp4", "C:\\V\\b.png", "\\\\nas\\c.mp4"]
+    assert Settings.read(std.json.encode(s)) == s
+    let many: Vec<str> = ["C:\\V\\${i}.mp4" for i in 0..5000u64]
+    assert sane_favorites(many).len() == MOST_FAVORITES
+}

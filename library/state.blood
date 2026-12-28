@@ -1,0 +1,1682 @@
+/// What the window knows, and what happens when something is pressed.
+namespace library
+
+@derive(Copy, Eq) pub enum Page { Clips, Clip, Settings, Builds }
+
+/// A setting and its new value.
+@derive(Copy, Eq) pub enum Change {
+    /// Low, medium, high, or 3 to choose everything.
+    Quality { v: u32 }
+    Seconds { v: u32 }, Height { v: u32 }, Fps { v: u32 }, Mbps { v: u32 }, Blur { v: u32 }, Codec { v: clip.Codec }, OpenAfter, Notify
+    Sound, Microphone, ClipSound, ScreenshotSound, ClipVolume { v: u32 }, ScreenshotVolume { v: u32 }, Autostart, Builds,
+    /// What a hotkey does: the length of a clip, 0 for a screenshot, `RECORD` or `MARK`.
+    KeyDoes { index: u64, seconds: u32 }, KeyGone { index: u64 }, Display { v: u32 }
+    /// How the library looks: a theme, how large clips are, how much light there is, or all of it as at first.
+    Theme { v: u32 }, Cards { v: u32 }, Halo { v: u32 }, PlainLooks, PictureShown { v: u32 }
+}
+
+/// What a small sheet under the header offers.
+@derive(Copy, Eq) pub enum Pop { Games, Sorts }
+
+pub enum Msg {
+    Go { page: Page }
+    Open { index: u64 }
+    /// Selects a clip, or stops selecting it.
+    Toggle { index: u64 }
+    /// Selects everything from the last selected clip to this one.
+    SelectTo { index: u64 }
+    SelectAll
+    SelectNone
+    CloseMenu
+    /// Moves the list of clips down, or up.
+    Scroll { by: f32 }
+    /// The list's bar was pressed, and dragged, this far down.
+    Grab { y: f32 }
+    Drag { y: f32 }
+    Play
+    /// The picture was pressed: plays or pauses, and twice fills the screen or no longer.
+    Press
+    Full
+    /// The bar was pressed here, as a part of the clip.
+    Seek { at: f32 }
+    /// It is dragged here, or let go. Only a new place is gone to: going again to where the needle was
+    /// put would take it back by as long as the button was held.
+    Scrub { at: f32 }
+    /// Plays from this second.
+    Jump { at: f32 }
+    /// How loud clips play here, in percent.
+    Volume { v: u32 }
+    Mute
+    /// Opens the choice of marks to show, or closes it.
+    Filter
+    /// Shows this kind of marks, or not.
+    Show { what: clip.What }
+    Nudge { by: f32 }
+    /// A cap of the bar was pressed, and its place is this far from there. Then it is dragged.
+    Hold { by: f32 }
+    From { at: f32 }
+    To { at: f32 }
+    MarkFrom
+    MarkTo
+    Trim
+    /// Puts the clip on the internet, and its link on the clipboard.
+    Link
+    /// Opens the choice of motion blur for a clip, or closes it. Then what was chosen, and to stop making it.
+    Smear
+    SmearDone
+    Blurred { level: u32 }
+    NoMoreBlur
+    /// Records without blur from now on, so that it can be chosen for each clip.
+    RecordSharp
+    /// In a dev build, copies to the released Horny Clipper's clips.
+    ToStable
+    Reveal
+    /// Asks first.
+    Delete
+    DeleteNow
+    Keep
+    /// Keeps the whole clip again.
+    Whole
+    /// Shows only the clips that have every word of this.
+    Find { text: str }
+    /// Goes to the search.
+    Search
+    /// Shows only the clips of this game, or of every game when it is empty.
+    OfGame { name: str }
+    GroupBy { by: GroupBy }
+    SortBy { by: SortBy }
+    /// Shows only the favorites, or everything again.
+    OnlyFavorites
+    /// Shows every clip again.
+    ShowAll
+    /// Opens the other games or the orders there, or closes them.
+    Drop { what: Pop, x: f32, y: f32 }
+    /// Makes this clip a favorite, or not anymore. Then the same for the clip with the menu, the open one or
+    /// the selected ones.
+    Star { index: u64 }
+    StarThese
+    /// Opens the picker for this colour, moves one of its bars, and takes what is typed as its hex.
+    PickColour { slot: clip.Slot }
+    Dial { hsv: Hsv }
+    Hex { change: ui.FieldChange }
+    HexNow
+    /// Keeps the colours that were picked, or goes back.
+    PickDone
+    PickCancel
+    /// Asks for a new name for the clip, and what was typed for it.
+    Rename
+    Name { change: ui.FieldChange }
+    NameNow
+    KeepName
+    Set { change: Change }
+    /// Waits for the keys of a hotkey, or stops waiting.
+    ChooseKey { index: u64 }
+    AddKey
+    /// Records the microphone at this place in the list, or Windows' default.
+    PickMicrophone { index: Option<u64> }
+    /// Another event's sound is chosen, one of them is, or the user's own file, and the picture behind the window.
+    TuneFor { event: u64 }, Tune { n: u32 }, PickSound, PickPicture, NoPicture
+    PickFolder
+    OpenFolder
+    /// A press beside what can be pressed.
+    Rest
+    Check
+    Update
+    /// Changes to the dev build of this pull request, or to the released Horny Clipper.
+    Try { pr: Option<u64> }
+    Start
+    /// Starts a recording, or stops it.
+    Record
+    /// Whether Horny Clipper should open each time a game was closed that clips were saved in.
+    OpenAfterGames { yes: bool }
+    /// Asks that again another time.
+    Later
+    /// Whether to show a notice each time something is saved outside a game.
+    Notifications { yes: bool }
+    /// On the notice of something saved: show it, or close the notice.
+    Watch
+    Dismiss
+}
+
+/// Stands for a recording where others have a clip's length.
+pub const RECORD: u32 = 0xffff_ffff
+/// The same for marking a moment.
+pub const MARK: u32 = 0xffff_fffe
+
+/// A clip or screenshot's thumbnail, once it has one.
+pub struct Thumb { pub path: str, pub image: ui.ImageId = ui.ImageId.none(), pub w: u32 = 0, pub h: u32 = 0 }
+
+/// The clip or screenshot that is open.
+pub struct Opened {
+    pub item: Item
+    pub player: Option<win.Player> = .None
+    pub image: ui.ImageId = ui.ImageId.none()
+    pub w: u32 = 16
+    pub h: u32 = 9
+    /// What the player shows before the clip's own start, in seconds.
+    pub lead: f64 = 0.0
+    pub playing: bool = false
+    pub at: f64 = 0.0
+    /// Where the needle was when it was last drawn.
+    pub drawn: f64 = 0.0
+    /// How far a cap's place is from where it is held.
+    pub held: f32 = 0.0
+    /// Where on the bar it was last pressed or dragged to.
+    pub sought: f32 = -1.0
+    pub from: f64 = 0.0
+    pub to: f64
+    /// Whether `w` and `h` are the clip's own size, and the size its picture has here now.
+    pub sized: bool = false
+    pub shown: Option<(u32, u32)> = .None
+    pub broken: bool = false
+    pub trimming: bool = false
+}
+
+/// A clip that is being given a name, and the name so far. `here` when it is typed where the open
+/// clip's name is, and not in a question.
+pub struct Naming {
+    pub path: str, pub field: ui.TextField, pub here: bool = false
+    /// The name it was given, and the one it has without: the game's and when.
+    pub given: str = "", pub plain: str = ""
+}
+
+/// Colours that are being picked. They are shown at once, and kept only when the user is done.
+pub struct Picking {
+    pub slot: clip.Slot
+    pub colours: clip.Colours
+    /// Whether any of them was changed.
+    pub changed: bool = false
+    pub hsv: Hsv
+    pub hex: ui.TextField
+    /// Whether what was typed is no colour.
+    pub bad: bool = false
+}
+
+/// The menu of a clip that was right-clicked.
+pub struct Menu { pub index: u64, pub x: f32, pub y: f32 }
+
+/// The recorder, as its status page shows it.
+@derive(Eq) pub struct Recorder {
+    pub running: bool = false, pub failed: bool = false, pub text: str = ""
+    /// What a minute takes now, in megabytes, once there is enough to tell.
+    pub minute: Option<u64> = .None
+    /// How long the recording is that is being made.
+    pub taping: Option<u64> = .None
+}
+
+pub struct State {
+    pub host: u64
+    pub page: Page = .Clips
+    /// Every clip, and what each can be found by.
+    pub all: Vec<Item> = []
+    pub words: Vec<str> = []
+    /// What is searched for, the game whose clips are shown if it is only one, and whether only favorites are.
+    pub query: str = ""
+    pub game: str = ""
+    pub only_starred: bool = false
+    /// How clips are put together and in order, until the window is closed.
+    pub group: GroupBy = .DayGame
+    pub sort: SortBy = .Newest
+    /// The clips that are shown, exactly in the order they are shown in, and the names over them.
+    pub items: Vec<Item> = []
+    pub groups: Vec<Group> = []
+    /// Every game, how many clips the search and the favorites leave of all games, and how many
+    /// favorites there are among what is searched for.
+    pub games: Vec<Game> = []
+    pub passed: u64 = 0
+    pub stars: u64 = 0
+    pub starred: Set<str> = Set.new<str>()
+    pub popped: Option<(Pop, f32, f32)> = .None
+    /// The settings were changed where they could not be saved.
+    pub unsaved: bool = false
+    pub picking: Option<Picking> = .None
+    /// The looks that are shown, and every colour of them.
+    pub looks: clip.Appearance = clip.Appearance {}
+    pub ink: Ink
+    pub dyes: Dyes = Dyes {}
+    /// Whether the window has them.
+    pub poured: bool = false
+    /// The colour of its title bar.
+    pub titled: Option<u32> = .None
+    /// Whether the folder that was picked for clips is not there.
+    pub lost_folder: bool = false
+    pub naming: Option<Naming> = .None
+    /// Whether the search has the keyboard.
+    pub typing: bool = false
+    /// What has the keyboard, since when, and whether a field's caret shows now: it blinks.
+    pub focus: ui.Id = ui.Id.none()
+    pub blink_at: i64 = 0
+    pub caret: bool = true
+    pub scanned: bool = false
+    /// How far down the list of clips is.
+    pub scroll: f32 = 0.0
+    /// When the window was started.
+    pub began: i64 = 0
+    /// When something was last pressed or typed.
+    pub touched: i64 = 0
+    /// Whether the list goes there little by little.
+    pub glides: bool = false
+    /// Where on its grip the list's bar is held.
+    pub held: f32 = 0.0
+    pub seen: Seen = Seen {}
+    /// The clips that thumbnails were last asked for.
+    pub asked: Option<(u64, u64)> = .None
+    pub thumbs: Vec<Thumb> = []
+    pub open: Option<Opened> = .None
+    /// Whether the open clip fills the screen, how the window was before, whether the controls are over the
+    /// clip, and when and where the pointer last moved.
+    pub full: bool = false
+    pub placed: Option<win.Placed> = .None
+    /// Whether F11 is kept for that.
+    pub kept_f11: bool = false
+    pub bars: bool = true
+    pub moved_at: i64 = 0
+    pub moved_to: Option<(f32, f32)> = .None
+    pub pressed_at: i64 = 0
+    /// How many pixels a point is, the room there last was for a clip, and since when.
+    pub scale: f32 = 1.0
+    pub room: Option<(f32, f32)> = .None
+    pub room_at: i64 = 0
+    /// The paths of the selected clips, in the order they were picked.
+    pub selected: Vec<str> = []
+    pub menu: Option<Menu> = .None
+    /// Whether the choice of marks to show is open.
+    pub filtering: bool = false
+    /// What will be deleted if the user agrees.
+    pub doomed: Vec<str> = []
+    pub settings: clip.Settings
+    /// The formats the graphics card can record in, H.264 first.
+    pub codecs: Vec<clip.Codec> = [.H264]
+    /// The volume that `Mute` goes back to.
+    pub loud: u32 = 100
+    pub cuts: Vec<Cut> = []
+    /// Whether `cuts` has changed since it was saved.
+    pub cut_changed: bool = false
+    /// The hotkey that waits for its keys, and since when the recorder has let go of them.
+    pub choosing: Option<u64> = .None
+    pub let_go: i64 = 0
+    pub displays: u32 = 1
+    /// The main display's size.
+    pub screen_w: u32 = 1920
+    pub screen_h: u32 = 1080
+    pub microphones: Vec<win.Microphone> = []
+    pub listened: i64 = 0
+    /// When a volume that was changed is saved, or 0. Dragging changes it many times.
+    pub settle: i64 = 0
+    /// The sound to play then: 0 for a clip's, 1 for a screenshot's.
+    pub settle_sound: Option<u64> = .None
+    pub recorder: Recorder = Recorder {}
+    pub saved: u64 = 0
+    /// How many recordings went wrong, once that is known.
+    pub trouble: Option<u64> = .None
+    /// Seconds between local time and UTC, for the clock on each clip.
+    pub zone: i64 = 0
+    pub now: i64 = 0
+    /// Nanoseconds since 1970.
+    pub today: i64 = 0
+    pub notice: str = ""
+    pub notice_until: i64 = 0
+    /// Whether Horny Clipper asks if it should open after games: it just did for the first time.
+    pub asking: bool = false
+    /// The same for the notices: one of them was just clicked for the first time.
+    pub asking_news: bool = false
+    /// The button the pointer rests on, and since when. Its words show after a while, where the
+    /// pointer was then, until it leaves or something is pressed.
+    pub tip_on: Tip = .Nothing
+    pub tip_since: i64 = 0
+    pub tip: Tip = .Nothing
+    pub tip_x: f32 = 0.0
+    pub tip_y: f32 = 0.0
+    pub tip_pressed: bool = false
+    pub version: str = ""
+    pub release: Option<clip.Release> = .None
+    /// Which dev build this is, if it is one.
+    pub mine: Option<Mine> = .None
+    /// What one can change to: the newest release, and the dev builds.
+    pub stable: Option<clip.Release> = .None
+    pub builds: Vec<Build> = []
+    /// Said in place of the builds while there are none.
+    pub no_builds: str = "Looking for builds"
+    /// When they were last looked up.
+    pub listed: i64 = 0
+    pub updating: bool = false
+    /// Whether an update should be installed as soon as it is found.
+    pub eager: bool = false
+    pub window: u64 = 0
+    pub fetched: u64 = 0
+    /// The clip that is on its way to get a link, how much of it is there, in percent, and the links that were
+    /// made, by `mark_of`.
+    pub linking: str = ""
+    pub linking_mark: str = ""
+    pub links: Map<str, str> = Map.new<str, str>()
+    pub sent: u64 = 0
+    /// The clip whose motion blur is being chosen, whether one is being made, and how much of it is done.
+    pub smear: Option<Smear> = .None
+    pub smearing: bool = false
+    pub smeared: u64 = 0
+    /// The event whose sound is being chosen.
+    pub tuning: u64 = 0
+    /// The picture behind the window, what it was last asked to be mixed with, whether that is being done, and a number
+    /// for each picture there was.
+    pub wall: Option<Wall> = .None
+    pub walled: Option<Veil> = .None
+    pub walling: bool = false
+    pub wall_turn: u64 = 0
+    pub looked: i64 = 0
+    pub pixels: Vec<u8> = []
+    /// The window goes before other programs, as while a clip plays.
+    pub hurries: bool = false
+    /// Jobs the worker has not answered yet.
+    pub waiting: u64 = 0
+    /// Whether thumbnails are being made.
+    pub pictures: bool = false
+    /// What was pressed since the last turn.
+    pub messages: Vec<Msg> = []
+    /// Whether the window must be drawn again.
+    pub dirty: bool = false
+    pub quitting: bool = false
+}
+
+/// What clips are played at before their room on the screen is known.
+const PREVIEW_W: u32 = 1280
+const PREVIEW_H: u32 = 720
+/// The window property that asks for an update.
+pub const UPDATE: str = "HornyClipperUpdate"
+/// The one that says the window was brought up because a game was closed.
+pub const RAISED: str = "HornyClipperRaised"
+/// How many thumbnails are kept. Windows keeps at most 256 pictures for a window.
+priv const KEPT: u64 = 48
+
+pub fn State.folder(s: State) -> str needs { win.Os, std.Unsafe } {
+    if s.settings.folder.len() > 0 { s.settings.folder.clone() } else { win.clips_folder() }
+}
+
+pub fn State.say(mut s: State, text: str) { s.notice = text.clone(); s.notice_until = s.now + 5 * clip.SECOND }
+
+/// What links and deleting are about: the open clip, the one with the menu, or the selected ones.
+/// A menu on a selected clip is about all of them.
+pub fn State.targets(s: State) -> Vec<str> {
+    if s.open is .Some(o) { return [o.item.path.clone()] }
+    if s.menu is .Some(m) {
+        if m.index >= s.items.len() { return [] }
+        let path = s.items[m.index].path
+        if !s.selected.any({ p => p == path }) { return [path.clone()] }
+    }
+    s.selected.clone()
+}
+
+/// Shows the menu of the clip under the pointer, if there is one.
+pub fn State.open_menu(mut s: State, pointed: Option<u64>, x: f32, y: f32) {
+    s.dirty = true
+    let was_open = s.menu.is_some()
+    s.menu = .None
+    if was_open || s.page != .Clips || s.doomed.len() > 0 { return }
+    if pointed is .Some(index) { if index < s.items.len() { s.menu = .Some(Menu { index, x, y }) } }
+}
+
+pub fn State.toggle(mut s: State, index: u64) {
+    if index >= s.items.len() { return }
+    let path = s.items[index].path.clone()
+    let left: Vec<str> = []
+    for p in s.selected { if p != path { left.push(p.clone()) } }
+    if left.len() == s.selected.len() { left.push(path) }
+    s.selected = left
+}
+
+priv fn State.select_to(mut s: State, index: u64) {
+    if index >= s.items.len() { return }
+    let from = index
+    if s.selected.len() > 0 {
+        let last = s.selected[s.selected.len() - 1]
+        for i in 0..s.items.len() { if s.items[i].path == last { from = i } }
+    }
+    for i in std.num.min(from, index)..std.num.max(from, index) + 1 {
+        let path = s.items[i].path.clone()
+        if !s.selected.any({ p => p == path }) { s.selected.push(path) }
+    }
+}
+
+/// Works out which clips are shown, in which order and under which names, and keeps only those of them selected.
+pub fn State.refilter(mut s: State) {
+    let terms = terms_of(s.query)
+    let starred = Set.new<str>()
+    for f in s.settings.favorites { let _ = starred.insert(f.clone()) }
+    if s.game.len() > 0 && !s.all.any({ i => i.source == s.game }) { s.game = "" }
+    let passed: Vec<Item> = []
+    let shown: Vec<Item> = []
+    s.stars = 0
+    for i in 0..s.all.len() {
+        if !found(s.words[i], terms) { continue }
+        let item = s.all[i]
+        let star = starred.contains(item.path)
+        let mine = s.game.len() == 0 || item.source == s.game
+        if star && mine { s.stars += 1 }
+        if s.only_starred && !star { continue }
+        passed.push(item.clone())
+        if mine { shown.push(item.clone()) }
+    }
+    s.starred = starred
+    s.games = games_of(s.all, passed)
+    s.passed = passed.len()
+    s.items = arrange(shown, s.group, s.sort, s.zone)
+    s.groups = groups_of(s.items, s.group, s.zone, day_of(s.today, s.zone))
+    // A menu is about a place in the list, which may have moved.
+    s.menu = .None
+    s.popped = .None
+    s.asked = .None
+    if s.selected.len() == 0 { return }
+    let there = Set.new<str>()
+    for i in s.items { let _ = there.insert(i.path.clone()) }
+    s.selected = [p.clone() for p in s.selected if there.contains(p)]
+}
+
+/// Whether anything keeps clips from being shown.
+pub fn State.filtered(s: State) -> bool { s.game.len() > 0 || s.only_starred || s.query.trim().len() > 0 }
+
+/// Handles what is about which clips are shown and how. False when `msg` is not.
+pub fn State.sift(mut s: State, msg: Msg) -> bool {
+    match msg {
+        .Find(text) => s.query = text.clone()
+        .OfGame(name) => s.game = if s.game == name { "" } else { name.clone() }
+        .GroupBy(by) => s.group = by
+        .SortBy(by) => s.sort = by
+        .OnlyFavorites => s.only_starred = !s.only_starred
+        .ShowAll => { s.query = ""; s.game = ""; s.only_starred = false }
+        _ => return false
+    }
+    s.scroll = 0.0
+    s.glides = false
+    s.refilter()
+    true
+}
+
+/// Makes clips favorites, or not anymore if all of them are. It says when there is no room.
+pub fn State.star(mut s: State, paths: [str]) {
+    if paths.len() == 0 { return }
+    let all = !paths.any({ p => !s.starred.contains(p) })
+    if all { s.settings.favorites = [f.clone() for f in s.settings.favorites if !paths.any({ p => p == f })] }
+    else {
+        for p in paths {
+            if s.starred.contains(p) { continue }
+            if s.settings.favorites.len() >= clip.MOST_FAVORITES { s.say("There is no room for more favorites"); break }
+            s.settings.favorites.push(p.clone())
+        }
+    }
+    s.unsaved = true
+    s.refilter()
+}
+
+/// Forgets the favorites that `gone` says are no more.
+priv fn State.prune(mut s: State, gone: Set<str>) {
+    if gone.len() == 0 { return }
+    s.settings.favorites = [f.clone() for f in s.settings.favorites if !gone.contains(f)]
+    s.unsaved = true
+}
+
+/// Another day began, or the clocks were changed: `Today` is another one now.
+pub fn State.new_day(mut s: State, today: i64, zone: i64) {
+    let same = day_of(today, zone) == day_of(s.today, s.zone) && zone == s.zone
+    s.today = today
+    if same { return }
+    s.zone = zone
+    let day = day_of(today, zone)
+    s.words = [words_of(i, zone, day) for i in s.all]
+    s.refilter()
+    s.dirty = true
+}
+
+/// The looks to show: those that are kept, or with the colours that are being picked.
+priv fn State.wanted_looks(s: State) -> clip.Appearance {
+    let a = s.settings.appearance
+    if s.picking is .Some(k) { if k.changed { a.use_colours(k.colours) } }
+    a
+}
+
+/// Makes the colours for the looks if they are others than before.
+pub fn State.repaint(mut s: State) {
+    let a = s.wanted_looks()
+    if a == s.looks { return }
+    if a.colours() != s.looks.colours() || (a.halo_strength > 0) != (s.looks.halo_strength > 0) { s.poured = false }
+    s.looks = a
+    s.ink = s.ink_now()
+    s.dirty = true
+}
+
+priv fn hex_field(rgb: u32) -> ui.TextField { let f = ui.TextField {}; f.set(clip.hex_name(rgb)); move f }
+
+/// Handles what is about the colour picker, without saving anything. False when `msg` is not.
+pub fn State.pick(mut s: State, msg: Msg) -> bool {
+    match msg {
+        .PickColour(slot) => {
+            let c = s.wanted_looks().colours()
+            let changed = false
+            if s.picking is .Some(k) { c = k.colours; changed = k.changed }
+            let v = c.at(slot)
+            s.picking = .Some(Picking { slot, colours: c, changed, hsv: hsv_of(v, 0.0), hex: hex_field(v) })
+        }
+        .Dial(hsv) => if std.mem.take(mut s.picking) is .Some(k) {
+            let n = move k
+            n.hsv = hsv
+            let v = hsv.hex()
+            if v != n.colours.at(n.slot) { n.changed = true; n.colours = n.colours.with(n.slot, v) }
+            n.hex = hex_field(v)
+            n.bad = false
+            s.picking = .Some(move n)
+        }
+        .Hex(change) => if std.mem.take(mut s.picking) is .Some(k) { let n = move k; let _ = n.hex.apply_change(change.clone()); n.bad = false; s.picking = .Some(move n); s.blink_at = s.now }
+        .HexNow => if std.mem.take(mut s.picking) is .Some(k) {
+            let n = move k
+            if clip.read_hex(n.hex.value) is .Some(v) {
+                if v != n.colours.at(n.slot) { n.changed = true; n.colours = n.colours.with(n.slot, v); n.hsv = hsv_of(v, n.hsv.h); n.hex = hex_field(v) }
+                n.bad = false
+            } else { n.bad = true }
+            s.picking = .Some(move n)
+        }
+        // What was typed last counts too, if it is a colour.
+        .PickDone => {
+            let _ = s.pick(.HexNow)
+            if std.mem.take(mut s.picking) is .Some(k) { if k.changed { s.settings.appearance.use_colours(k.colours); s.unsaved = true } }
+        }
+        .PickCancel => s.picking = .None
+        _ => return false
+    }
+    true
+}
+
+/// Asks for a name for the clip that is open or has the menu. It starts with the one it was given.
+pub fn State.start_naming(mut s: State, here: bool) {
+    let targets = s.targets()
+    if targets.len() != 1 { return }
+    let path = targets[0].clone()
+    let given = ""
+    let plain = ""
+    for i in s.all { if i.path == path { given = given_name(path, i.source); plain = plain_name(i.source, i.saved, s.zone) } }
+    // All of it is chosen, as in Explorer, so that typing replaces it.
+    let field = ui.TextField {}
+    field.set(given)
+    field.select_all()
+    s.naming = .Some(Naming { path, field, here, given, plain })
+}
+
+/// Gives the clip its new name: the file is renamed, so the name is the same everywhere.
+priv fn State.name_now(mut s: State) needs { win.Os, win.Notify, std.Unsafe, std.sys.Fs } {
+    let .Some(n) = s.naming else { return }
+    let typed = n.field.value.trim()
+    // Without a name it is called what Horny Clipper called it.
+    if typed.len() == 0 && (n.given.len() == 0 || n.plain.len() == 0) { s.naming = .None; return }
+    let old = n.path.clone()
+    let name = clip.file_name(if typed.len() == 0 { n.plain } else { typed })
+    let new = "${win.folder_of(old)}\\${name}${old[old.len() - 4..old.len()]}"
+    if new == old { s.naming = .None; return }
+    // Only the case of its letters may change.
+    let same = std.text.ascii_lower_str(new) == std.text.ascii_lower_str(old)
+    if !same && (try { std.sys.Fs.exists(new)? } catch { std.sys.IoError { .. } => true }) { s.say("There is already one called ${name}"); return }
+    // The player holds the file open.
+    let playing = false
+    s.with_open { mut o => if o.item.path == old { if std.mem.take(mut o.player) is .Some(p) { p.close(); playing = true } } }
+    let done = try { std.sys.Fs.rename(old, new)?; true } catch { std.sys.IoError { .. } => false }
+    if done { s.moved(old, new); if s.unsaved { s.save_settings() } }
+    if playing { let volume = loudness(s.settings.player_volume); let size = if s.open is .Some(o) { s.pixels_of(o) } else { (PREVIEW_W, PREVIEW_H) }; s.with_open { mut o => start(mut o, volume, size, o.at, o.playing) } }
+    if !done { s.say("Windows would not rename it. Another program may have it open."); return }
+    s.naming = .None
+}
+
+/// Follows a file that was renamed.
+priv fn State.moved(mut s: State, old: str, new: str) {
+    let today = day_of(s.today, s.zone)
+    for i in 0..s.all.len() {
+        if s.all[i].path != old { continue }
+        let item = s.all[i].clone()
+        item.path = new.clone()
+        s.words[i] = words_of(item, s.zone, today)
+        s.all[i] = move item
+    }
+    s.selected = [if p == old { new.clone() } else { p.clone() } for p in s.selected]
+    let thumbs: Vec<Thumb> = []
+    for t in s.thumbs { let k = t.clone(); if k.path == old { k.path = new.clone() }; thumbs.push(move k) }
+    s.thumbs = thumbs
+    let cuts: Vec<Cut> = []
+    for c in s.cuts { let k = c.clone(); if k.path == old { k.path = new.clone(); s.cut_changed = true }; cuts.push(move k) }
+    s.cuts = cuts
+    if s.settings.favorites.any({ f => f == old }) {
+        s.settings.favorites = [if f == old { new.clone() } else { f.clone() } for f in s.settings.favorites]
+        s.unsaved = true
+    }
+    if s.linking == old { s.linking = new.clone() }
+    s.with_open { mut o => if o.item.path == old { o.item.path = new.clone() } }
+    s.refilter()
+}
+
+/// Makes a link to a clip, or copies the one that was made. Asked again on the way, it stops.
+priv fn State.link(mut s: State, d: Desk, path: str) needs { win.Os, std.sys.Fs } {
+    if s.linking.len() > 0 {
+        if s.linking != path { s.say("Another clip is on its way, ${s.sent}%. Try this one after it."); return }
+        if s.sent >= 100 { s.say("All of it is sent. The link comes in a moment."); return }
+        s.unlink(d)
+        return
+    }
+    let .Some((mark, bytes)) = mark_of(path) else { s.say("This one is not there any more"); return }
+    if s.links.get_cloned(mark) is .Some(url) { s.copy_link(url, ""); return }
+    if bytes > MOST_SENT { s.say(too_large(bytes)); return }
+    // Who has set an end may expect that only that part is sent.
+    let whole = if s.open is .Some(o) { o.from <= 0.0 && o.to >= o.item.seconds } else { true }
+    d.link(path)
+    s.linking = path.clone()
+    s.linking_mark = mark
+    s.sent = 0
+    s.waiting += 1
+    s.say(if whole { "Making a link" } else { "Making a link to the whole clip. Save the trim first to share only that." })
+}
+
+/// Nobody wants the link that is being made.
+priv fn State.unlink(mut s: State, d: Desk) { d.inbox.with { mut i => i.unlink = true }; s.say("Stopping the link") }
+
+/// It is kept too, so that nothing has to be sent again when another program has the clipboard.
+priv fn State.copy_link(mut s: State, url: str, hint: str) needs { win.Os } {
+    s.say(if win.copy_text(s.window, url) { "Link copied. Anyone who has it can watch.${hint}" } else { "The link is made, but another program keeps the clipboard. Press Copy link again." })
+}
+
+/// What the button for a link to this clip says.
+pub fn State.link_words(s: State, path: str) -> str { if s.linking != path { "Copy link" } else if s.sent < 100 { "Stop link ${s.sent}%" } else { "Almost there" } }
+
+/// Handles one message.
+pub fn State.on(mut s: State, d: Desk, msg: Msg) needs { win.Os, win.Notify, std.Unsafe, std.sys.Fs, ui.WindowHost } {
+    let targets = s.targets()
+    let popped = s.popped
+    s.touched = win.now()
+    s.menu = .None
+    s.popped = .None
+    s.tip = .Nothing
+    s.tip_pressed = true
+    if s.choosing.is_some() && !(msg is .ChooseKey { .. }) { s.stop_choosing() }
+    if msg is .Find { .. } { s.blink_at = s.now }
+    if s.sift(msg) { return }
+    // Another colour is picked after what was typed for this one.
+    if msg is .PickColour { .. } { let _ = s.pick(.HexNow) }
+    if s.pick(msg) { if s.unsaved { s.save_settings() }; return }
+    match msg {
+        // Handled above.
+        .Find { .. } | .OfGame { .. } | .GroupBy { .. } | .SortBy { .. } | .OnlyFavorites | .ShowAll => {}
+        .PickColour { .. } | .Dial { .. } | .Hex { .. } | .HexNow | .PickDone | .PickCancel => {}
+        .Drop { what, x, y } => s.popped = if popped.is_some() { .None } else { .Some((what, x, y)) }
+        .Star(index) => if index < s.items.len() { s.star([s.items[index].path.clone()]); s.save_settings() }
+        .StarThese => if targets.len() > 0 { s.star(targets); s.save_settings() }
+        .Filter => s.filtering = !s.filtering
+        .Show(what) => { s.settings.toggle_shown(what); s.save_settings() }
+        .Go(page) => {
+            // Going away from a name that is typed above the clip keeps it.
+            if s.naming is .Some(n) { if n.here { s.name_now() } }
+            s.naming = .None
+            s.close_clip()
+            s.selected = []
+            s.picking = .None
+            s.page = page
+            // Listed before the page is first drawn, so nothing moves when they arrive.
+            if page == .Settings { s.listen(); s.looked = 0 }
+            if page == .Builds { s.look_for_builds(d) }
+        }
+        .Toggle(index) => s.toggle(index)
+        .SelectTo(index) => s.select_to(index)
+        .SelectAll => { s.selected = []; for i in s.items { s.selected.push(i.path.clone()) } }
+        .SelectNone => s.selected = []
+        .CloseMenu => {}
+        .Open(index) => if index < s.items.len() { s.open_item(d, s.items[index].clone()) }
+        .Scroll(by) => {
+            let to = std.num.clamp(s.scroll + by, 0.0, s.seen.most)
+            // Far away, every clip on the way would go by.
+            s.glides = std.num.max(to - s.scroll, s.scroll - to) < s.seen.tall * 2.0
+            s.scroll = to
+        }
+        .Grab(y) => {
+            let (from, to) = s.seen.grip(s.scroll)
+            // Beside the grip: it comes to the pointer.
+            s.held = if y >= from && y <= to { y - from } else { (to - from) / 2.0 }
+            s.glides = false
+            s.scroll = s.seen.scroll_at(y - s.held)
+        }
+        .Drag(y) => { s.glides = false; s.scroll = s.seen.scroll_at(y - s.held) }
+        .Volume(v) => s.set_volume(v)
+        .Mute => { let v = s.settings.player_volume; s.set_volume(if v > 0 { 0 } else { s.loud }); if v > 0 { s.loud = v } }
+        .Press => {
+            if s.open is .Some(o) { if o.item.video { s.playback(.Play) } }
+            let twice = s.now - s.pressed_at < TWICE
+            s.pressed_at = if twice { 0 } else { s.now }
+            if twice { s.set_full(!s.full) }
+        }
+        .Full => s.set_full(!s.full)
+        .Play | .Seek { .. } | .Scrub { .. } | .Jump { .. } | .Nudge { .. } | .Hold { .. } | .From { .. } | .To { .. } | .MarkFrom | .MarkTo | .Whole => s.playback(msg)
+        .Trim => {
+            let job = if s.open is .Some(o) { if o.trimming { Option<Job>.None } else { Option<Job>.Some(Job.Trim { path: o.item.path.clone(), from: o.from, to: o.to }) } } else { Option<Job>.None }
+            if move job is .Some(j) { d.add(move j); s.waiting += 1; s.with_open({ mut o => o.trimming = true }) }
+        }
+        .Link => if targets.len() > 0 { s.link(d, targets[0]) }
+        .Smear => if targets.len() == 1 && std.text.ascii_lower_str(targets[0]).ends_with(".mp4") {
+            s.smear = .Some(smear_of(targets[0], s.settings.old_blur))
+            s.with_open { mut o => o.playing = false; if o.player is .Some(p) { p.play(false) } }
+        }
+        .SmearDone => s.smear = .None
+        .NoMoreBlur => { s.smear = .None; d.inbox.with { mut i => i.enough = true } }
+        .Blurred(level) => if std.mem.take(mut s.smear) is .Some(now) {
+            if s.smearing { return }
+            if level == now.level && !(now.old && level > 0) { return }
+            let want = Smear { path: now.path, origin: now.origin, level, had: now.had }
+            let to = blurred_name(want.origin, level)
+            // The one without, or one that was made before.
+            let there = try { std.sys.Fs.exists(to)? } catch { std.sys.IoError { .. } => false }
+            if there && (level == 0 || is_made(to)) { s.open_file(d, to); return }
+            // The new one takes the place of an old one, which nothing may have open then.
+            if there { if s.open is .Some(o) { if o.item.path == to { s.open_file(d, want.origin) } } }
+            d.blur(move want)
+            s.smearing = true
+            s.smeared = 0
+            s.waiting += 1
+            s.say("Adding motion blur")
+        }
+        .RecordSharp => {
+            s.smear = .None
+            s.settings.blur = 0
+            s.save_settings()
+            s.say("New clips are recorded without blur. Add it here afterwards.")
+        }
+        .ToStable => if targets.len() > 0 && s.mine.is_some() {
+            d.add(.ToStable { paths: targets.clone() })
+            s.waiting += 1
+            s.say(if targets.len() == 1 { "Copying to stable" } else { "Copying ${targets.len()} files to stable" })
+        }
+        .Reveal => if targets.len() > 0 { win.reveal(targets[0]) }
+        .Delete => {
+            s.doomed = targets
+            s.with_open { mut o => o.playing = false; if o.player is .Some(p) { p.play(false) } }
+        }
+        .Keep => s.doomed = []
+        // The field takes them when it is drawn: `main` does it.
+        .Search | .Rename => {}
+        .Name(change) => if std.mem.take(mut s.naming) is .Some(n) { let m = move n; let _ = m.field.apply_change(change.clone()); s.naming = .Some(move m); s.blink_at = s.now }
+        .NameNow => s.name_now()
+        .KeepName => s.naming = .None
+        .DeleteNow => {
+            let doomed = std.mem.take(mut s.doomed)
+            if doomed.len() == 0 { return }
+            // The player holds the file open.
+            s.close_clip()
+            // Nor does anyone want to share what they delete.
+            if doomed.any({ p => p == s.linking }) { s.unlink(d) }
+            for p in doomed { note_cut(mut s.cuts, p, 0.0, 0.0, 0.0) }
+            save_cuts(s.cuts)
+            s.page = .Clips
+            s.selected = []
+            let gone = if doomed.len() == 1 { "Moved to the recycle bin" } else { "Moved ${doomed.len()} files to the recycle bin" }
+            s.say(if win.recycle(doomed) { gone } else if doomed.len() == 1 { "Could not delete it" } else { "Could not delete all of them" })
+            s.rescan(d)
+        }
+        .Set(change) => {
+            match change {
+                .Quality(v) => s.settings.use_preset(match v { 0 => .Low, 1 => .Medium, 2 => .High, _ => .Custom }, s.screen_h)
+                .OpenAfter => { s.settings.open_after = !s.settings.open_after; s.settings.open_after_asked = true }
+                .Notify => { s.settings.notify = !s.settings.notify; s.settings.notify_asked = true }
+                .Seconds(v) => s.settings.seconds = v
+                .Height(v) => s.settings.height = v
+                .Fps(v) => s.settings.fps = v
+                .Mbps(v) => s.settings.mbps = v
+                .Blur(v) => s.settings.blur = v
+                .Codec(v) => s.settings.set_codec(v)
+                .Sound => s.settings.sound = !s.settings.sound
+                .Microphone => s.settings.microphone = !s.settings.microphone
+                .ClipSound => { s.settings.clip_sound = !s.settings.clip_sound; s.settle_soon(.Some(0)); return }
+                .ScreenshotSound => { s.settings.screenshot_sound = !s.settings.screenshot_sound; s.settle_soon(.Some(1)); return }
+                .ClipVolume(v) => { s.settings.clip_volume = v; s.settle_soon(.Some(0)); return }
+                .ScreenshotVolume(v) => { s.settings.screenshot_volume = v; s.settle_soon(.Some(1)); return }
+                .Autostart => s.settings.autostart = !s.settings.autostart
+                .Builds => { s.settings.builds = !s.settings.builds; if s.settings.builds && has_builds() { s.look_for_builds(d) } }
+                .Display(v) => s.settings.display = v
+                .KeyDoes { index, seconds } => if index < s.settings.hotkeys.len() {
+                    let h = s.settings.hotkeys[index]
+                    h.record = seconds == RECORD
+                    h.mark = seconds == MARK
+                    if h.saves() { h.seconds = seconds }
+                    s.settings.hotkeys[index] = h
+                }
+                .KeyGone(index) => s.drop_hotkey(index)
+                .Theme(v) => { s.picking = .None; s.settings.appearance.use_theme(v) }
+                .Cards(v) => s.settings.appearance.card_size = std.num.min(v, 2)
+                .Halo(v) => s.settings.appearance.halo_strength = std.num.min(v, 2)
+                .PlainLooks => { s.picking = .None; s.settings.appearance = clip.Appearance {}; s.no_picture() }
+                .PictureShown(v) => { s.settings.picture_shown = v; s.settle_soon(.None); return }
+            }
+            s.save_settings()
+        }
+        .ChooseKey(index) => {
+            let same = s.choosing == .Some(index)
+            s.stop_choosing()
+            if !same { s.start_choosing(index) }
+        }
+        .AddKey => {
+            // Another length than the ones there are.
+            let seconds: u32 = 30
+            for n in [30u32, 60, 120, 10] { if !s.settings.hotkeys.any({ h => h.seconds == n && h.saves() }) { seconds = n; break } }
+            s.settings.hotkeys.push(clip.Hotkey { seconds })
+            s.start_choosing(s.settings.hotkeys.len() - 1)
+        }
+        .PickMicrophone(index) => {
+            s.settings.microphone_id = if index is .Some(i) { if i < s.microphones.len() { s.microphones[i].id.clone() } else { "" } } else { "" }
+            s.settings.microphone = true
+            s.save_settings()
+        }
+        .TuneFor(event) => s.tuning = std.num.min(event, clip.EVENTS.len() - 1)
+        .Tune(n) => s.choose_tune(s.tuning, n)
+        .PickSound => s.pick_sound(d)
+        .PickPicture => s.pick_picture(d)
+        .NoPicture => { s.no_picture(); s.save_settings() }
+        .PickFolder => {
+            let folder = win.pick_folder(win.Api.foreground_window())
+            if folder.len() > 0 { s.settings.folder = folder; s.save_settings(); s.rescan(d) }
+        }
+        .OpenFolder => { let f = s.folder(); let _ = try { std.sys.Fs.make_dir_all(f)?; true } catch { std.sys.IoError { .. } => false }; win.open_path(f, "") }
+        .Rest => {}
+        .Check => { d.add(.Check { asked: true }); s.waiting += 1; s.say("Checking for updates") }
+        .Update => if !s.updating { if s.release is .Some(r) { d.add(.Fetch { release: r.clone() }); s.updating = true; s.waiting += 1 } }
+        .Try(pr) => if !s.updating {
+            if s.version.len() == 0 { s.say("This copy was not installed, so it cannot change to another build"); return }
+            let new = if pr is .Some(n) {
+                let found: Option<clip.Release> = .None
+                for b in s.builds { if b.pr == n { found = .Some(b.release.clone()) } }
+                found
+            } else { s.stable.clone() }
+            if new is .Some(r) {
+                s.release = .Some(r.clone())
+                s.messages.push(.Update)
+            }
+        }
+        .Start => win.open_path("${win.folder_of(win.program_path())}\\HornyClipper.exe", "--background")
+        .Record => { let _ = win.ask(win.ASK_RECORD, 0, if s.recorder.taping.is_some() { 2 } else { 1 }); s.looked = s.now - clip.SECOND * 2 / 5 }
+        .OpenAfterGames(yes) => {
+            s.asking = false
+            s.settings.open_after = yes
+            s.settings.open_after_asked = true
+            s.save_settings()
+            if !yes { s.say("Got it. Horny Clipper won't open after games anymore. You can change this in Settings.") }
+        }
+        .Notifications(yes) => {
+            s.asking_news = false
+            s.settings.notify = yes
+            s.settings.notify_asked = true
+            s.save_settings()
+            if !yes { s.say("Got it. We won't show these notifications again. You can turn them back on in Settings.") }
+        }
+        .Later => if s.asking { s.asking = false } else { s.asking_news = false }
+        // The notice's own.
+        .Watch | .Dismiss => {}
+    }
+}
+
+pub fn State.with_open(mut s: State, f: |mut Opened| -> ()) {
+    if std.mem.take(mut s.open) is .Some(open) {
+        let o = move open
+        f(mut o)
+        s.open = .Some(move o)
+    }
+}
+
+priv fn State.drop_hotkey(mut s: State, index: u64) {
+    let left: Vec<clip.Hotkey> = []
+    for i in 0..s.settings.hotkeys.len() { if i != index { left.push(s.settings.hotkeys[i]) } }
+    s.settings.hotkeys = left
+}
+
+priv fn State.start_choosing(mut s: State, index: u64) needs { win.Os } {
+    s.choosing = .Some(index)
+    s.let_go = 0
+    choose_key(s.window, true)
+}
+
+/// Stops waiting for keys. A hotkey that never got any goes.
+priv fn State.stop_choosing(mut s: State) needs { win.Os } {
+    let .Some(index) = s.choosing else { return }
+    s.choosing = .None
+    s.dirty = true
+    choose_key(s.window, false)
+    if index < s.settings.hotkeys.len() && s.settings.hotkeys[index].key == 0 { s.drop_hotkey(index) }
+    let _ = win.ask(win.ASK_KEYS, 0, 0)
+}
+
+/// Takes the keys that were pressed for a hotkey.
+priv fn State.choose(mut s: State) needs { win.Os, std.Unsafe, std.sys.Fs } {
+    let .Some(index) = s.choosing else { return }
+    // The recorder takes its hotkeys back by itself if this window is gone.
+    if s.now - s.let_go > clip.SECOND { s.let_go = s.now; let _ = win.ask(win.ASK_KEYS, 0, 3000) }
+    match chosen_key(s.window) {
+        .Waiting => {}
+        .GaveUp => s.stop_choosing()
+        .Keys { key, with } => {
+            if index >= s.settings.hotkeys.len() { s.stop_choosing(); return }
+            s.dirty = true
+            let h = s.settings.hotkeys[index]
+            h.key = key
+            h.with = with
+            for i in 0..s.settings.hotkeys.len() {
+                if i != index && s.settings.hotkeys[i].same(h) { s.say("${h.name()} is one of your hotkeys already"); return }
+            }
+            s.settings.hotkeys[index] = h
+            s.stop_choosing()
+            s.save_settings()
+        }
+    }
+}
+
+pub fn State.settle_soon(mut s: State, sound: Option<u64>) needs { win.Os } {
+    s.settle = win.now() + clip.SECOND / 4
+    s.settle_sound = sound
+}
+
+priv fn State.set_volume(mut s: State, v: u32) needs { win.Os, std.Unsafe } {
+    s.settings.player_volume = v
+    s.with_open { mut o => if o.player is .Some(p) { p.volume(loudness(v)) } }
+    s.settle_soon(.None)
+}
+
+/// From percent to what the player takes. Ears hear steps of the square as even.
+priv fn loudness(percent: u32) -> f64 { percent.to_f64() * percent.to_f64() / 10_000.0 }
+
+/// Saves a volume that was changed. A sound's is played: the recorder has the sounds, and plays
+/// them only if they are on.
+pub fn State.settle_now(mut s: State) needs { win.Os, std.Unsafe, std.sys.Fs } {
+    if s.settle == 0 { return }
+    s.settle = 0
+    s.save_settings()
+    if s.settle_sound is .Some(which) { let _ = win.ask(win.ASK_SOUND, 0, which) }
+}
+
+priv fn State.save_settings(mut s: State) needs { win.Os, std.Unsafe, std.sys.Fs } {
+    s.unsaved = false
+    if win.save_settings(s.settings) { let _ = win.ask(win.ASK_RELOAD, 0, 0) } else { s.say("Could not save the settings") }
+}
+
+priv fn State.rescan(mut s: State, d: Desk) needs { win.Os, std.Unsafe } { d.add(.Scan { folder: s.folder() }); s.waiting += 1 }
+
+/// Whether the user wants to see builds that are not released, or is in one.
+pub fn State.tries_builds(s: State) -> bool { has_builds() && (s.settings.builds || s.mine.is_some()) }
+
+/// Sees which builds there are.
+pub fn State.look_for_builds(mut s: State, d: Desk) needs { win.Os } {
+    s.listed = win.now()
+    s.waiting += 1
+    d.add(.Builds)
+}
+
+/// Whether the dev build that runs was made again since, as after feedback.
+pub fn State.made_again(s: State) -> bool {
+    let .Some(m) = s.mine else { return false }
+    s.builds.any({ b => b.pr == m.pr && clip.newer(b.release.version, s.version) })
+}
+
+/// Installs the newest release if there is one, as the tray's menu asks for.
+pub fn State.update_now(mut s: State, d: Desk) needs { win.Os } {
+    // From a dev build there is more than one way to go.
+    if s.mine.is_some() { s.messages.push(.Go(.Builds)); return }
+    if s.updating || s.eager { return }
+    s.eager = true
+    d.add(.Check { asked: true })
+    s.waiting += 1
+    s.say("Checking for updates")
+}
+
+/// How long a field's caret shows, and then does not.
+priv const BLINK: i64 = clip.SECOND * 53 / 100
+
+/// Whether something is typed into a field.
+pub fn State.in_field(s: State) -> bool { s.focus == search_field() || s.focus == name_field() || s.focus == title_field() || s.picking.is_some() && s.focus == s.seen.hex }
+
+/// Takes note of what has the keyboard. A name typed above the clip is kept when it is left, as
+/// in Explorer.
+pub fn State.focus_on(mut s: State, id: ui.Id) needs { win.Os } {
+    s.typing = id == search_field()
+    if id == s.focus { return }
+    if s.focus == title_field() { if s.naming is .Some(n) { if n.here { s.messages.push(.NameNow) } } }
+    // What was typed for a colour counts when the field is left.
+    if s.picking.is_some() && s.focus == s.seen.hex { s.messages.push(.HexNow) }
+    s.focus = id
+    s.blink_at = win.now()
+    s.caret = true
+    s.dirty = true
+}
+
+/// Whether the open clip has a picture as large as it should be, or never will.
+priv fn State.is_shown(s: State) -> bool {
+    let .Some(o) = s.open else { return true }
+    o.broken || !o.item.video || s.room == s.seen.room && o.shown.is_some() && o.shown == .Some(s.pixels_of(o))
+}
+
+/// Whether the wheel moves the page that is shown, with nothing over it.
+pub fn State.glides_here(s: State) -> bool {
+    (s.page == .Clips || s.page == .Settings) && s.menu.is_none() && s.popped.is_none() && !s.filtering && s.doomed.len() == 0 && s.smear.is_none()
+        && !s.asking && !s.asking_news && (if s.naming is .Some(n) { n.here } else { true })
+}
+
+/// Whether the window is to be seen: once there are clips to show, or they take long.
+pub fn State.is_open(s: State) -> bool { s.host != 0 && (s.scanned || s.open.is_some() || s.now - s.began > clip.SECOND / 2) }
+
+/// How long the window may sleep when nobody touches it, in milliseconds.
+pub fn State.patience(s: State) -> u64 {
+    if s.open is .Some(o) { if o.playing { return 0 } }
+    // Until the caret blinks.
+    if s.in_field() { return std.num.max(((BLINK - (s.now - s.blink_at) % BLINK) * 1000 / clip.SECOND).to_u64(), 1) }
+    if s.pictures { return 15 }
+    if s.tip_waits() { return 50 }
+    // The pointer over a clip that fills the screen is watched, and a clip that was moved shows its picture a little later.
+    let soon = s.open.is_some() && (s.full || s.now - s.touched < 2 * clip.SECOND || !s.is_shown())
+    if s.waiting > 0 || s.settle > 0 || s.choosing.is_some() || soon { 30 } else { 400 }
+}
+
+/// How long the pointer rests on a button before its words show.
+priv const TIP_WAIT: i64 = clip.SECOND * 3 / 5
+
+priv fn State.tip_waits(s: State) -> bool { s.tip_on != .Nothing && s.tip == .Nothing && !s.tip_pressed }
+
+/// Shows the words of the button the pointer rests on, or stops.
+priv fn State.tips(mut s: State) needs { win.Os } {
+    let on = s.seen.tip
+    if on != s.tip_on {
+        s.tip_on = on
+        s.tip_since = s.now
+        s.tip_pressed = false
+        if s.tip != .Nothing { s.tip = .Nothing; s.dirty = true }
+    } else if s.tip_waits() && s.now - s.tip_since > TIP_WAIT {
+        s.tip = on
+        let (x, y) = pointer(s.window)
+        s.tip_x = x
+        s.tip_y = y
+        s.dirty = true
+    }
+}
+
+/// Everything that happens without being asked: once per turn of the window's loop.
+pub fn State.tick(mut s: State, d: Desk) needs { win.Os, win.Notify, std.Unsafe, std.sys.Fs, ui.WindowHost } {
+    // While a clip plays, once for every picture the screen shows, so that the needle runs evenly.
+    let plays = if s.open is .Some(o) { o.playing } else { false }
+    // Before other programs, so that a busy computer does not make the clip stutter.
+    if plays != s.hurries { s.hurries = plays; let _ = win.Api.thread_priority(win.Api.current_thread(), if plays { 15 } else { 0 }) }
+    if plays { win.next_refresh() }
+    s.now = win.now()
+    if s.now > s.settle { s.settle_now() }
+    s.repaint()
+    if s.host != 0 { s.hang(d) }
+    if !s.poured && s.host != 0 {
+        s.dyes.pour(s.host, s.ink)
+        s.poured = true
+        s.dirty = true
+    }
+    if s.window != 0 && s.titled != .Some(s.ink.title) { s.titled = .Some(s.ink.title); win.set_title_colour(s.window, s.ink.title) }
+    s.choose()
+    if s.window != 0 && s.open.is_some() != s.kept_f11 { s.kept_f11 = !s.kept_f11; keep_f11(s.window, s.kept_f11) }
+    if s.open.is_some() {
+        if f11(s.window) { s.set_full(!s.full) }
+        s.follow_size()
+        s.watch_pointer()
+    }
+    let caret = !s.in_field() || (s.now - s.blink_at) / BLINK % 2 == 0
+    if caret != s.caret { s.caret = caret; s.dirty = true }
+    s.tips()
+    if s.notice.len() > 0 && s.now > s.notice_until { s.notice = ""; s.dirty = true }
+    if s.now - s.looked > clip.SECOND / 2 {
+        s.looked = s.now
+        s.keep_cuts()
+        s.look_at_recorder(d)
+        // An update waits for the end of this.
+        let trimming = if s.open is .Some(o) { o.trimming } else { false }
+        let busy = plays || trimming || s.linking.len() > 0 || s.smearing || s.updating || s.waiting > 0 || s.in_field() || s.naming.is_some() || s.doomed.len() > 0 || s.choosing.is_some()
+        let name = win.wide(win.BUSY)
+        if busy { let _ = win.Api.set_prop(s.window, name.view_of(), 1) } else { let _ = win.Api.remove_prop(s.window, name.view_of()) }
+        // Another copy of this program was started to update, and left the request on this window.
+        if win.Api.remove_prop(s.window, win.wide(UPDATE).view_of()) != 0 { s.update_now(d) }
+        // Or because a game was closed, or to show a clip.
+        if win.Api.remove_prop(s.window, win.wide(RAISED).view_of()) != 0 { s.raised() }
+        let wanted = asked_to_open(s.window)
+        if wanted.len() > 0 { s.open_file(d, wanted); s.from_news() }
+        // One may be finished while the user waits for it here.
+        if s.page == .Builds && !s.updating && s.now - s.listed > 20 * clip.SECOND { s.look_for_builds(d) }
+        if s.page == .Settings && s.now - s.listened > 2 * clip.SECOND {
+            s.listen()
+        }
+    }
+    let (done, fetched, sent, smeared, pictures) = d.inbox.with { mut i => (std.mem.take(mut i.done), i.fetched, i.sent, i.smeared, i.wanted.len() + i.busy.len() > 0) }
+    s.pictures = pictures
+    if fetched != s.fetched || done.len() > 0 { s.dirty = true }
+    s.fetched = fetched
+    if s.linking.len() > 0 && sent != s.sent { s.sent = sent; s.say(if sent < 100 { "Making a link, ${sent}%" } else { "Almost there" }); s.dirty = true }
+    // For as long as it takes.
+    if s.linking.len() > 0 { s.notice_until = s.now + 5 * clip.SECOND }
+    if s.smearing && smeared != s.smeared { s.smeared = smeared; if s.linking.len() == 0 { s.say("Adding motion blur, ${smeared}%") }; s.dirty = true }
+    if s.smearing { s.notice_until = s.now + 5 * clip.SECOND }
+    for r in move done { s.take(d, move r) }
+    if s.page == .Clips && s.asked != .Some((s.seen.first, s.seen.end)) { s.want_thumbs(d) }
+    // Showing a picture takes some milliseconds. The needle comes after it, so that it is where it is by then.
+    // Nobody sees them while the window is put away.
+    if s.window == 0 || win.Api.is_iconic(s.window) == 0 { s.new_picture() }
+    let moved = false
+    s.with_open { mut o => moved = step(mut o) }
+    if moved { s.dirty = true }
+}
+
+/// Lists the microphones, which come and go.
+priv fn State.listen(mut s: State) needs { win.Os, std.Unsafe } {
+    s.listened = s.now
+    let found = win.microphones()
+    if found != s.microphones { s.microphones = found; s.dirty = true }
+}
+
+priv fn State.look_at_recorder(mut s: State, d: Desk) needs { win.Os, std.Unsafe } {
+    let r = Recorder {}
+    if win.Page.open() is .Some(p) {
+        r.running = win.recorder_window() != 0
+        r.failed = p.get(.State) == win.STATE_FAILED
+        // It changes all the time, and only the settings show it.
+        let held = p.get(.Seconds)
+        if s.page == .Settings && held >= 10 { r.minute = .Some(p.get(.Bytes) * 60 / held / 1_000_000) }
+        r.text = if r.failed { p.text(.Error) } else { p.text(.Source) }
+        let since = p.get(.Recording).to_i64()
+        if r.running && since > 0 { r.taping = .Some((std.num.max(s.now - since, 0) / clip.SECOND).to_u64()) }
+        let trouble = p.get(.Trouble)
+        if r.running && s.trouble.is_some() && s.trouble != .Some(trouble) { s.say(p.text(.Error)); s.dirty = true }
+        s.trouble = .Some(trouble)
+        let saved = p.get(.Saved)
+        p.close()
+        if saved != s.saved { s.saved = saved; s.rescan(d) }
+    }
+    if s.recorder != r { s.dirty = true }
+    s.recorder = r
+}
+
+/// Uses what the worker finished.
+priv fn State.take(mut s: State, d: Desk, move done: Done) needs { win.Os, win.Notify, std.Unsafe, std.sys.Fs, ui.WindowHost } {
+    if s.waiting > 0 && !(done is .Thumb { .. }) { s.waiting -= 1 }
+    match move done {
+        .Items { items, folder, there } => {
+            s.lost_folder = !there && s.settings.folder.len() > 0
+            let today = day_of(s.today, s.zone)
+            s.words = [words_of(i, s.zone, today) for i in items]
+            s.all = items
+            s.scanned = true
+            // A favorite is forgotten once its file is really gone. A drive that is not there says nothing.
+            if there {
+                let have = Set.new<str>()
+                for i in s.all { let _ = have.insert(i.path.clone()) }
+                let gone = Set.new<str>()
+                for f in s.settings.favorites {
+                    if !f.starts_with("${folder}\\") || have.contains(f) { continue }
+                    if !(try { std.sys.Fs.exists(f)? } catch { std.sys.IoError { .. } => true }) { let _ = gone.insert(f.clone()) }
+                }
+                s.prune(gone)
+            }
+            s.refilter()
+            if s.unsaved { s.save_settings() }
+            // An empty list may be a drive that is not there.
+            if s.all.len() > 0 {
+                let left: Vec<Cut> = []
+                for c in s.cuts { if s.all.any({ i => i.path == c.path }) { left.push(c.clone()) } }
+                if left.len() != s.cuts.len() { s.cuts = left; s.cut_changed = true }
+            }
+            // Forget the thumbnails of files that are gone, and of those that had none: they may now.
+            let keep: Vec<Thumb> = []
+            for t in s.thumbs {
+                if !t.image.is_none() && s.all.any({ i => i.path == t.path }) { keep.push(t.clone()) } else { s.forget(t) }
+            }
+            s.thumbs = keep
+        }
+        .Thumb { path, picture } => {
+            let left: Vec<Thumb> = []
+            for t in s.thumbs { if t.path == path { s.forget(t) } else { left.push(t.clone()) } }
+            let t = Thumb { path }
+            if picture is .Some(p) {
+                t.image = ui.ImageId { raw: ui.WindowHost.image(s.host, 0, p.rgba.view_of(), p.w.to_u64(), p.h.to_u64()).to_u32() }
+                t.w = p.w
+                t.h = p.h
+            }
+            left.push(move t)
+            s.thumbs = left
+        }
+        .View { path, picture } => {
+            let host = s.host
+            s.with_open { mut o =>
+                if o.item.path == path {
+                    o.image = ui.ImageId { raw: ui.WindowHost.image(host, 0, picture.rgba.view_of(), picture.w.to_u64(), picture.h.to_u64()).to_u32() }
+                    o.w = picture.w
+                    o.h = picture.h
+                }
+            }
+        }
+        .Trimmed(_) => { s.with_open({ mut o => o.trimming = false }); s.say("Saved the trimmed clip"); s.rescan(d) }
+        .Checked { release, asked } => {
+            if asked { s.say(if release.is_some() { "An update is ready" } else if s.version.len() == 0 { "This copy was not installed, so it cannot update itself" } else { "Horny Clipper is up to date" }) }
+            // Not in the place of one that is being fetched.
+            if !s.updating { s.release = release }
+            if s.eager && s.release.is_some() { s.messages.push(.Update) }
+            s.eager = false
+        }
+        .Builds { stable, found } => { s.no_builds = "There are no builds to try right now"; s.stable = stable; s.builds = found; s.dirty = true }
+        .Codecs(found) => { s.codecs = move found; s.dirty = true }
+        .NoBuilds(why) => { s.no_builds = why; s.dirty = true }
+        .ToStable { copied, there, failed } => s.say(
+            if failed > 0 { if copied + there + failed == 1 { "Could not copy it to stable" } else { "Could not copy ${failed} of them to stable" } }
+            else if copied == 0 { if there == 1 { "It is in stable already" } else { "They are in stable already" } }
+            else if copied + there == 1 { "Copied to stable" } else { "Copied ${copied + there} files to stable" }
+        )
+        .Fetched(package) => {
+            if s.mine.is_none() { if s.release is .Some(r) { if r.tag == "dev" { win.forget_dev_settings() } } }
+            install(package); s.quitting = true }
+        .Linked { url, hint } => {
+            s.linking = ""
+            s.links.insert(std.mem.take(mut s.linking_mark), url.clone())
+            s.copy_link(url, hint)
+        }
+        .Blurred { path, origin, level } => {
+            s.smearing = false
+            // Whoever still looks at the clip sees what it became.
+            let here = if s.open is .Some(o) { blur_in(o.item.path).0 == origin && s.naming.is_none() && s.doomed.len() == 0 && !o.trimming } else { false }
+            if here { let full = s.full; s.open_file(d, path); s.set_full(full) }
+            s.say("Saved with ${std.text.ascii_lower_str(BLURS[level.to_u64()])} blur, as a new clip")
+            s.rescan(d)
+        }
+        .Tuned { event, name } => if event < s.settings.own_sounds.len() {
+            s.settings.own_sounds[event] = name
+            s.say("This is the sound now")
+            s.choose_tune(event, clip.OWN_TUNE)
+        }
+        .Hung(name) => { s.settings.picture = name; s.wall_turn += 1; s.say("This is the background now"); s.save_settings() }
+        .Unmade(why) => s.say(why)
+        .Walled(picture) => {
+            s.walling = false
+            // It may have been taken off meanwhile.
+            if s.settings.picture.len() > 0 { s.cover(picture) }
+        }
+        .NoWall(why) => { s.walling = false; s.bare(); s.say(why) }
+        .Unblurred(why) => { s.smearing = false; s.say(why) }
+        .Unlinked(why) => { s.linking = ""; s.say(why) }
+        .Failed(why) => { s.updating = false; s.eager = false; s.with_open({ mut o => o.trimming = false }); s.say(why) }
+    }
+}
+
+priv fn State.forget(s: State, t: Thumb) needs { ui.WindowHost } { if !t.image.is_none() { let _ = ui.WindowHost.release_image(s.host, t.image.raw.to_u64()) } }
+
+/// Asks for the thumbnails that are missing: of the clips on show first, then of a page below and
+/// above, so they are there when the user gets to them. What was asked before and is no longer
+/// near is dropped.
+priv fn State.want_thumbs(mut s: State, d: Desk) needs { win.Os, ui.WindowHost } {
+    s.asked = .Some((s.seen.first, s.seen.end))
+    let end = std.num.min(s.seen.end, s.items.len())
+    let first = std.num.min(s.seen.first, end)
+    if first == end { return }
+    let extra = std.num.min(end - first, if end - first < KEPT { (KEPT - (end - first)) / 2 } else { 0 })
+    let from = first - std.num.min(first, extra)
+    let near: Vec<str> = []
+    for i in first..std.num.min(end + extra, s.items.len()) { near.push(s.items[i].path.clone()) }
+    for i in from..first { near.push(s.items[first + from - 1 - i].path.clone()) }
+    let wanted: Vec<str> = []
+    for p in near { if !s.thumbs.any({ t => t.path == p }) { wanted.push(p.clone()) } }
+    if s.thumbs.len() + wanted.len() > KEPT {
+        let keep: Vec<Thumb> = []
+        for t in s.thumbs { if near.any({ p => p == t.path }) { keep.push(t.clone()) } else { s.forget(t) } }
+        s.thumbs = keep
+    }
+    if wanted.len() > 0 { s.pictures = true }
+    d.want(wanted)
+}
+
+/// The window came up because a game was closed. The first time, it asks whether it should.
+pub fn State.raised(mut s: State) { if !s.settings.open_after_asked { s.asking = true; s.dirty = true } }
+
+/// The window came up because a notice was clicked. The first time, it asks whether to keep showing them.
+pub fn State.from_news(mut s: State) { if !s.settings.notify_asked && s.settings.notify { s.asking_news = true; s.dirty = true } }
+
+/// Shows a clip or screenshot that may not be listed yet.
+pub fn State.open_file(mut s: State, d: Desk, path: str) needs { win.Os, win.Notify, std.Unsafe, std.sys.Fs, ui.WindowHost } {
+    s.selected = []
+    s.menu = .None
+    s.dirty = true
+    if item_of(path) is .Some(item) { s.open_item(d, item) } else { s.close_clip(); s.page = .Clips; s.say("That file is gone") }
+}
+
+priv fn State.open_item(mut s: State, d: Desk, item: Item) needs { win.Os, win.Notify, std.Unsafe, std.sys.Fs, ui.WindowHost } {
+    s.close_clip()
+    let o = Opened { to: item.seconds, item: item.clone() }
+    if cut_of(s.cuts, item.path, item.seconds) is .Some(c) { o.from = c.0; o.to = c.1; o.at = c.0 }
+    if item.video {
+        let m = about(item.path)
+        o.lead = m.lead
+        // The thumbnail of a file that Horny Clipper did not save has its shape too.
+        o.sized = m.w > 0 && m.h > 0
+        for t in s.thumbs { if t.path == item.path && t.w > 0 && t.h > 0 { o.w = t.w; o.h = t.h } }
+        if m.w > 0 && m.h > 0 { o.w = m.w; o.h = m.h }
+        start(mut o, loudness(s.settings.player_volume), s.pixels_of(o), o.from, true)
+    } else { d.add(.View { path: item.path.clone() }); s.waiting += 1 }
+    s.open = .Some(move o)
+    s.page = .Clip
+}
+
+/// Two presses this close together are a double click.
+priv const TWICE: i64 = clip.SECOND * 2 / 5
+/// The controls over a clip that fills the screen go this long after the pointer last moved, unless it is
+/// on them.
+priv const BARS_STAY: i64 = clip.SECOND * 5 / 2
+
+/// How many pixels a picture `w` by `h` takes in a room of `room` points. What is left over is even, so
+/// the picture starts on a whole pixel and stays sharp.
+pub fn film(w: u32, h: u32, room: (f32, f32), scale: f32) -> (u32, u32) {
+    let (rw, rh) = ((room.0 * scale).round().to_u32(), (room.1 * scale).round().to_u32())
+    let (pw, ph) = contain(w, h, rw.to_f32(), rh.to_f32())
+    let (pw, ph) = (std.num.clamp(pw.round().to_u32(), 2, std.num.max(rw, 2)), std.num.clamp(ph.round().to_u32(), 2, std.num.max(rh, 2)))
+    let odd_w = if rw > pw { (rw - pw) % 2 } else { 0 }
+    let odd_h = if rh > ph { (rh - ph) % 2 } else { 0 }
+    (pw - odd_w, ph - odd_h)
+}
+
+/// The size to have a clip's pictures in: that on the screen, so each pixel is one of the clip's when it
+/// fills a screen as large as it is, and never more than there is in the clip.
+priv fn State.pixels_of(s: State, o: Opened) -> (u32, u32) {
+    let .Some(room) = s.room else { return fit(o.w, o.h, PREVIEW_W, PREVIEW_H) }
+    let want = film(o.w, o.h, room, s.scale)
+    if o.sized && (want.0 > o.w || want.1 > o.h) { (o.w, o.h) } else { want }
+}
+
+/// Has the player follow the size of the picture on the screen, once that has settled.
+priv fn State.follow_size(mut s: State) needs { win.Os, std.Unsafe } {
+    let scale = std.num.max(win.Api.window_dpi(s.window), 96).to_f32() / 96.0
+    if scale != s.scale { s.scale = scale; s.dirty = true }
+    if s.seen.room.is_none() { return }
+    if s.seen.room != s.room { s.room = s.seen.room; s.room_at = s.now }
+    if s.now - s.room_at < clip.SECOND / 10 { return }
+    let size = if s.open is .Some(o) { s.pixels_of(o) } else { return }
+    s.with_open { mut o =>
+        if std.mem.take(mut o.player) is .Some(there) {
+            let p = move there
+            // Without the memory for it, it stays as it is.
+            if (p.w, p.h) != size { let _ = try { p.resize(size.0, size.1)?; true } catch { win.Error { .. } => false } }
+            o.player = .Some(move p)
+        }
+    }
+}
+
+/// Fills the screen with the open clip, or puts the window back.
+pub fn State.set_full(mut s: State, on: bool) needs { win.Os, std.Unsafe } {
+    if on == s.full || on && (s.open.is_none() || s.naming.is_some()) { return }
+    s.full = on
+    s.filtering = false
+    s.bars = true
+    s.moved_at = s.now
+    s.dirty = true
+    hide_pointer(s.window, false)
+    if s.window == 0 { return }
+    if on { s.placed = .Some(win.fill_display(s.window)) }
+    else if std.mem.take(mut s.placed) is .Some(p) { win.unfill_display(s.window, p) }
+}
+
+/// Shows the controls over a clip that fills the screen while the pointer moves or the clip stands still.
+priv fn State.watch_pointer(mut s: State) needs { win.Os } {
+    if !s.full { return }
+    let at = pointer(s.window)
+    if s.moved_to != .Some(at) { s.moved_to = .Some(at); s.moved_at = s.now }
+    let plays = if s.open is .Some(o) { o.playing } else { false }
+    let low = if s.room is .Some(room) { at.1 > room.1 - BARS_H } else { false }
+    let on = !plays || s.filtering || s.now - s.moved_at < BARS_STAY || low
+    if on != s.bars { s.bars = on; s.dirty = true; hide_pointer(s.window, !on) }
+}
+
+/// Opens a clip's player at `at` seconds.
+priv fn start(mut o: Opened, volume: f64, size: (u32, u32), at: f64, play: bool) needs { win.Os, win.Notify, std.Unsafe } {
+    let (w, h) = size
+    o.player = try { .Some(win.Player.open(o.item.path, w, h)?) } catch { win.Error { .. } => .None }
+    if o.player is .Some(p) { p.volume(volume); p.seek(at + o.lead); p.play(play); o.playing = play } else { o.broken = true }
+}
+
+/// `w` by `h` scaled to fit, in even numbers.
+pub fn fit(w: u32, h: u32, most_w: u32, most_h: u32) -> (u32, u32) {
+    if w == 0 || h == 0 { return (most_w, most_h) }
+    if w.to_u64() * most_h.to_u64() > h.to_u64() * most_w.to_u64() {
+        (most_w, std.num.max((most_w.to_u64() * h.to_u64() / w.to_u64()).to_u32() & 0xffff_fffe, 2))
+    } else { (std.num.max((most_h.to_u64() * w.to_u64() / h.to_u64()).to_u32() & 0xffff_fffe, 2), most_h) }
+}
+
+/// Saves the cuts if they have changed.
+pub fn State.keep_cuts(mut s: State) needs { win.Os, std.Unsafe, std.sys.Fs } {
+    if s.cut_changed { save_cuts(s.cuts) }
+    s.cut_changed = false
+}
+
+pub fn State.close_clip(mut s: State) needs { win.Os, std.Unsafe, std.sys.Fs, ui.WindowHost } {
+    s.filtering = false
+    s.set_full(false)
+    s.keep_cuts()
+    if std.mem.take(mut s.open) is .Some(o) {
+        if o.player is .Some(p) { p.close() }
+        if !o.image.is_none() { let _ = ui.WindowHost.release_image(s.host, o.image.raw.to_u64()) }
+    }
+}
+
+/// The needle is drawn again when it has moved by one of this many parts of the bar: less than can be seen.
+priv const STEPS: f64 = 6000.0
+
+/// Keeps the open clip's clock, and plays the kept part round and round. True when the needle has moved.
+priv fn step(mut o: Opened) -> bool needs { win.Os, std.Unsafe } {
+    if o.player is .Some(p) {
+        if p.broken() { o.broken = true; o.playing = false; return true }
+        if !p.ready() { return false }
+        // Media Foundation measures the file itself; trust it over nothing.
+        if o.to <= 0.0 { o.to = p.length() - o.lead; o.item.seconds = o.to }
+        if o.playing {
+            let at = std.num.max(p.at() - o.lead, 0.0)
+            // The player's clock steps back a little when the sound starts. The needle waits for it.
+            if at > o.at || o.at - at > 0.3 { o.at = at }
+            if o.at >= o.to - 0.01 || p.ended() { o.at = o.from; p.seek(o.from + o.lead); p.play(true) }
+        }
+    }
+    let moved = std.f64.abs(o.at - o.drawn) * STEPS > o.item.seconds
+    if moved { o.drawn = o.at }
+    moved
+}
+
+/// Shows the player's newest picture.
+priv fn State.new_picture(mut s: State) needs { win.Os, std.Unsafe, ui.WindowHost } {
+    let px = std.mem.take(mut s.pixels)
+    let host = s.host
+    let new = false
+    s.with_open { mut o =>
+        if o.player is .Some(p) {
+            if p.picture(mut px, !o.playing) {
+                new = true
+                let w = p.w.to_u64()
+                let h = p.h.to_u64()
+                // One of another size takes its place.
+                if o.shown != .Some((p.w, p.h)) && !o.image.is_none() { let _ = ui.WindowHost.release_image(host, o.image.raw.to_u64()); o.image = ui.ImageId.none() }
+                // An image that is never freed keeps its number, so this fills the same one.
+                o.image = ui.ImageId { raw: ui.WindowHost.image(host, o.image.raw.to_u64(), px.view_of(), w, h).to_u32() }
+                o.shown = .Some((p.w, p.h))
+            }
+        }
+    }
+    s.pixels = move px
+    if new { s.dirty = true }
+}
+
+priv fn State.playback(mut s: State, msg: Msg) needs { win.Os, std.Unsafe } {
+    let cut = Option<Cut>.None
+    let whole: f64 = 0.0
+    s.with_open { mut o =>
+        let length = o.item.seconds
+        // The shortest clip worth keeping.
+        let least = std.num.min(0.5, length)
+        let goto: Option<f64> = .None
+        match msg {
+            .Play => o.playing = !o.playing
+            .Seek(at) => { o.sought = at; goto = .Some(at.to_f64() * length) }
+            .Scrub(at) => if at != o.sought { o.sought = at; goto = .Some(at.to_f64() * length) }
+            .Jump(at) => { goto = .Some(std.num.clamp(at.to_f64(), o.from, o.to)); o.playing = true }
+            .Nudge(by) => goto = .Some(o.at + by.to_f64())
+            .Hold(by) => o.held = by
+            .From(at) => { o.from = std.num.clamp(at.to_f64() * length, 0.0, o.to - least); goto = .Some(o.from) }
+            .To(at) => { o.to = std.num.clamp(at.to_f64() * length, o.from + least, length); goto = .Some(o.to); o.playing = false }
+            .MarkFrom => o.from = std.num.clamp(o.at, 0.0, o.to - least)
+            .MarkTo => o.to = std.num.clamp(o.at, o.from + least, length)
+            .Whole => { o.from = 0.0; o.to = length }
+            _ => {}
+        }
+        if goto is .Some(t) { o.at = std.num.clamp(t, 0.0, length) }
+        if o.player is .Some(p) {
+            if goto.is_some() { p.seek(o.at + o.lead) }
+            p.play(o.playing)
+        }
+        whole = length
+        cut = .Some(Cut { path: o.item.path.clone(), from: o.from, to: o.to })
+    }
+    if cut is .Some(c) {
+        if msg is .From { .. } | .To { .. } | .MarkFrom | .MarkTo | .Whole { note_cut(mut s.cuts, c.path, c.from, c.to, whole); s.cut_changed = true }
+    }
+}
+
+pub fn filled() -> State {
+    // Open for long, so that it is drawn as it stays.
+    let s = State { settings: clip.Settings {}, host: 1, began: -clip.SECOND, ink: ink_of(clip.Appearance {}), today: some_items()[0].saved }
+    s.all = some_items()
+    let today = day_of(s.today, 0)
+    s.words = [words_of(i, 0, today) for i in s.all]
+    s.refilter()
+    move s
+}
+
+priv fn shown(s: State) -> str { let out = ""; for i in s.items { out = "${out}${stem(i.path)} " }; out }
+
+test "the list, the names over it and what is pressed are one order" {
+    let s = filled()
+    assert shown(s) == "ace shot zen Bastion late old newyear pic " && s.groups.len() == 6 && s.passed == 8
+    for (by, _) in GROUPINGS {
+        for (sort, _) in SORTS {
+            assert s.sift(.GroupBy(by)) && s.sift(.SortBy(sort))
+            assert s.items.len() == 8 && s.groups[s.groups.len() - 1].end == 8
+            // The clip at a place is the one that is selected and opened there.
+            for i in 0..8u64 { s.selected = []; s.toggle(i); assert s.selected == [s.items[i].path.clone()]; s.menu = .Some(Menu { index: i, x: 0.0, y: 0.0 }); assert s.targets() == s.selected; s.menu = .None }
+        }
+    }
+}
+
+test "a range of clips is selected across the names between them" {
+    let s = filled()
+    s.toggle(1)
+    s.select_to(5)
+    assert s.selected.len() == 5
+    for i in 1..6u64 { let p = s.items[i].path; assert s.selected.any({ q => q == p }) }
+    // Another order keeps them, and what is hidden is no longer selected.
+    let _ = s.sift(.GroupBy(.Game))
+    let _ = s.sift(.SortBy(.Largest))
+    assert s.selected.len() == 5
+    let _ = s.sift(.OfGame("Desktop"))
+    assert s.selected.len() == 2 && s.items.len() == 2
+    let _ = s.sift(.ShowAll)
+    assert s.items.len() == 8 && s.selected.len() == 2
+}
+
+test "a game, a search and favorites narrow the list together" {
+    let s = filled()
+    s.scroll = 300.0
+    let _ = s.sift(.OfGame("Overwatch"))
+    assert shown(s) == "zen Bastion late " && s.scroll == 0.0 && s.passed == 8 && s.games[0].found == 3 && s.filtered()
+    s.star([s.items[2].path.clone()])
+    assert s.stars == 1 && s.unsaved
+    let _ = s.sift(.OnlyFavorites)
+    assert shown(s) == "late " && s.games[0].found == 1 && s.games[1].found == 0 && s.passed == 1
+    let _ = s.sift(.Find("zen"))
+    assert s.items.len() == 0 && s.groups.len() == 0 && s.stars == 0
+    let _ = s.sift(.ShowAll)
+    assert s.items.len() == 8 && !s.filtered() && s.query == ""
+    // The same game again shows all of them.
+    let _ = s.sift(.OfGame("Desktop"))
+    let _ = s.sift(.OfGame("Desktop"))
+    assert s.game == "" && s.items.len() == 8
+}
+
+test "a game that is gone is no longer picked" {
+    let s = filled()
+    let _ = s.sift(.OfGame("Desktop"))
+    s.all = [i.clone() for i in s.all if i.source != "Desktop"]
+    s.words = [words_of(i, 0, 0) for i in s.all]
+    s.refilter()
+    assert s.game == "" && s.items.len() == 6 && s.games.len() == 2
+}
+
+test "a favorite follows its file, and goes with it" {
+    let s = filled()
+    let (a, b) = (s.items[0].path.clone(), s.items[2].path.clone())
+    s.star([a.clone(), b.clone()])
+    assert s.settings.favorites.len() == 2 && s.starred.contains(a)
+    s.unsaved = false
+    s.moved(a, "C:\\V\\Counter-Strike 2\\Best.mp4")
+    assert s.unsaved && s.starred.contains("C:\\V\\Counter-Strike 2\\Best.mp4") && !s.starred.contains(a) && s.settings.favorites.len() == 2
+    let gone = Set.new<str>()
+    let _ = gone.insert(b.clone())
+    s.prune(gone)
+    s.refilter()
+    assert s.settings.favorites == ["C:\\V\\Counter-Strike 2\\Best.mp4"] && s.stars == 1
+    // Some of them are: then all are. All of them are: then none.
+    let both = [s.items[0].path.clone(), "C:\\V\\Counter-Strike 2\\Best.mp4"]
+    if both[0] == both[1] { both[0] = s.items[1].path.clone() }
+    s.star(both)
+    assert s.settings.favorites.len() == 2
+    s.star(both)
+    assert s.settings.favorites.len() == 0
+}
+
+test "there is an end to favorites" {
+    let s = filled()
+    s.settings.favorites = ["C:\\V\\x${i}.mp4" for i in 0..clip.MOST_FAVORITES]
+    s.refilter()
+    s.star([s.items[0].path.clone()])
+    assert s.settings.favorites.len() == clip.MOST_FAVORITES && s.notice.len() > 0
+}
+
+test "colours are shown while they are picked, and kept when the user is done" {
+    let s = filled()
+    let before = s.settings.appearance
+    assert s.pick(.PickColour(.Accent))
+    let _ = s.pick(.Dial(Hsv { h: 210.0, s: 100.0, v: 100.0 }))
+    s.repaint()
+    assert s.looks.theme == clip.CUSTOM && s.looks.accent == 0x0080ff && s.settings.appearance == before && !s.unsaved
+    let _ = s.pick(.PickCancel)
+    s.repaint()
+    assert s.looks == before && s.picking.is_none()
+    let _ = s.pick(.PickColour(.Text))
+    s.picking = .Some(Picking { slot: .Text, colours: before.colours(), hsv: hsv_of(before.text, 0.0), hex: hex_field(0x00ff00) })
+    let _ = s.pick(.PickDone)
+    s.repaint()
+    assert s.settings.appearance.custom && s.settings.appearance.text == 0x00ff00 && s.unsaved && s.looks == s.settings.appearance
+}
+
+test "a hex that is none changes nothing" {
+    let s = filled()
+    let _ = s.pick(.PickColour(.Halo))
+    let f = ui.TextField {}
+    f.set("#12345")
+    if std.mem.take(mut s.picking) is .Some(k) { let n = move k; n.hex = move f; s.picking = .Some(move n) }
+    let _ = s.pick(.HexNow)
+    if s.picking is .Some(k) { assert k.bad && !k.changed && k.colours == clip.colours_of(clip.FIRST) } else { assert false }
+    let _ = s.pick(.PickDone)
+    assert !s.unsaved && s.settings.appearance == clip.Appearance {}
+}
+
+test "a new day gives clips other names" {
+    let s = filled()
+    assert s.groups[0].title.starts_with("Today")
+    s.new_day(s.today + 86_400_000_000_000, 0)
+    assert s.groups[0].title.starts_with("Yesterday") && s.dirty && s.words[0].contains("yesterday")
+}
+
+test "a clip's picture has the pixels it takes on the screen" {
+    assert film(1920, 1080, (1920.0, 1080.0), 1.0) == (1920, 1080)
+    assert film(1920, 1080, (1536.0, 864.0), 1.25) == (1920, 1080)
+    assert film(2560, 1080, (1920.0, 1080.0), 1.0) == (1920, 810)
+    let (w, h) = film(1920, 1080, (1072.0, 568.0), 1.0)
+    assert w <= 1072 && h <= 568 && (1072 - w) % 2 == 0 && (568 - h) % 2 == 0
+    let s = filled()
+    let o = Opened { to: 1.0, item: s.items[0].clone(), w: 1920, h: 1080, sized: true }
+    assert s.pixels_of(o) == (1280, 720)
+    s.room = .Some((1920.0, 1080.0))
+    assert s.pixels_of(o) == (1920, 1080)
+    s.room = .Some((3840.0, 2160.0))
+    assert s.pixels_of(o) == (1920, 1080)
+}

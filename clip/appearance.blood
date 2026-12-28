@@ -1,0 +1,141 @@
+/// How the library looks: six colours, how large the clips are and how much light there is. The library
+/// makes every other colour from these six.
+namespace clip
+
+/// The six colours, as 0xRRGGBB.
+@derive(Copy, Eq) pub struct Colours { pub accent: u32, pub halo: u32, pub background: u32, pub surface: u32, pub text: u32, pub muted: u32 }
+
+@derive(Copy, Eq) pub enum Slot { Accent, Halo, Background, Surface, Text, Muted }
+
+pub const SLOTS: [Slot; 6] = [.Accent, .Halo, .Background, .Surface, .Text, .Muted]
+
+/// The theme of colours that were picked one by one.
+pub const CUSTOM: u32 = 8
+
+pub const THEMES: [str; 8] = ["Blood", "Ember", "Frost", "Toxic", "Royal", "Bubblegum", "Black and white", "Daylight"]
+
+priv const PRESETS: [Colours; 8] = [
+    Colours { accent: 0xd61f2c, halo: 0xe8202e, background: 0x0b0708, surface: 0x1b1113, text: 0xf6efec, muted: 0xb9a8a4 }
+    Colours { accent: 0xff7a2f, halo: 0xff5a1f, background: 0x0c0908, surface: 0x1c1512, text: 0xfbf1e8, muted: 0xcbb6a6 }
+    Colours { accent: 0x4cb8ff, halo: 0x2f8fff, background: 0x060a12, surface: 0x0f1a2a, text: 0xedf5ff, muted: 0xa9bdd6 }
+    Colours { accent: 0x8be04e, halo: 0x59d43a, background: 0x050a07, surface: 0x0e1912, text: 0xeefce8, muted: 0xa9c2ab }
+    Colours { accent: 0x8f7bff, halo: 0x6a54ff, background: 0x0a0713, surface: 0x17112b, text: 0xf3efff, muted: 0xb8add8 }
+    Colours { accent: 0xff5fa8, halo: 0xff3d95, background: 0x0e070c, surface: 0x1e101a, text: 0xfff0f7, muted: 0xd3aec4 }
+    Colours { accent: 0xffffff, halo: 0xffffff, background: 0x000000, surface: 0x0d0d0d, text: 0xffffff, muted: 0xa6a6a6 }
+    Colours { accent: 0xc92a36, halo: 0xd64550, background: 0xf3efe9, surface: 0xfffdf9, text: 0x1f1a18, muted: 0x695f59 }
+]
+
+/// What it looks like before anything is picked: black and white, as the logo is.
+pub const FIRST: u32 = 6
+
+/// The colours of a theme. The first one's for a number that is none.
+pub fn colours_of(theme: u32) -> Colours { PRESETS[if theme < CUSTOM { theme.to_u64() } else { FIRST.to_u64() }] }
+
+@derive(std.Json, Copy, Eq)
+pub struct Appearance {
+    /// Which of `THEMES`, or `CUSTOM`.
+    pub theme: u32 = FIRST
+    /// Whether the colours below were picked one by one.
+    pub custom: bool = false
+    pub accent: u32 = 0xffffff
+    pub halo: u32 = 0xffffff
+    pub background: u32 = 0x000000
+    pub surface: u32 = 0x0d0d0d
+    pub text: u32 = 0xffffff
+    pub muted: u32 = 0xa6a6a6
+    /// Compact, Cozy or Large.
+    pub card_size: u32 = 1
+    /// Clean, which is flat and plain, or glass with a soft or a strong halo.
+    pub halo_strength: u32 = 0
+}
+
+pub fn Appearance.colours(a: Appearance) -> Colours {
+    Colours { accent: a.accent, halo: a.halo, background: a.background, surface: a.surface, text: a.text, muted: a.muted }
+}
+
+priv fn Appearance.take(mut a: Appearance, c: Colours) {
+    a.accent = c.accent
+    a.halo = c.halo
+    a.background = c.background
+    a.surface = c.surface
+    a.text = c.text
+    a.muted = c.muted
+}
+
+/// Changes to one of `THEMES`, and takes its colours.
+pub fn Appearance.use_theme(mut a: Appearance, theme: u32) {
+    if theme >= CUSTOM { return }
+    a.theme = theme
+    a.custom = false
+    a.take(colours_of(theme))
+}
+
+/// Changes to colours that were picked one by one.
+pub fn Appearance.use_colours(mut a: Appearance, c: Colours) {
+    a.theme = CUSTOM
+    a.custom = true
+    a.take(c)
+}
+
+pub fn Colours.at(c: Colours, slot: Slot) -> u32 {
+    match slot { .Accent => c.accent, .Halo => c.halo, .Background => c.background, .Surface => c.surface, .Text => c.text, .Muted => c.muted }
+}
+
+pub fn Colours.with(c: Colours, slot: Slot, rgb: u32) -> Colours {
+    let v = rgb & 0xff_ffff
+    match slot {
+        .Accent => Colours { accent: v, ..c }, .Halo => Colours { halo: v, ..c }, .Background => Colours { background: v, ..c }
+        .Surface => Colours { surface: v, ..c }, .Text => Colours { text: v, ..c }, .Muted => Colours { muted: v, ..c }
+    }
+}
+
+/// The same with sane values, whatever the file said. A theme always has its own colours.
+pub fn Appearance.sane(a: Appearance) -> Appearance {
+    let out = a
+    out.card_size = std.num.min(a.card_size, 2)
+    out.halo_strength = std.num.min(a.halo_strength, 2)
+    if a.custom || a.theme >= CUSTOM {
+        let c = a.colours()
+        for s in SLOTS { c = c.with(s, c.at(s)) }
+        out.use_colours(c)
+    } else { out.use_theme(a.theme) }
+    out
+}
+
+/// `#D61F2C`
+pub fn hex_name(rgb: u32) -> str {
+    let digits = "0123456789ABCDEF"
+    let out = "#"
+    for i in 0..6u32 { let d = (rgb >> (20 - i * 4) & 15).to_u64(); out.push(digits[d..d + 1]) }
+    out
+}
+
+/// Reads six hexadecimal digits, with or without a `#` before them.
+pub fn read_hex(text: str) -> Option<u32> {
+    let t = text.trim()
+    let from: u64 = if t.starts_with("#") { 1 } else { 0 }
+    if t.len() != from + 6 { return .None }
+    let v: u32 = 0
+    for i in from..t.len() {
+        let c = t.byte(i)
+        let d = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { return .None }
+        v = v << 4 | d.to_u32()
+    }
+    .Some(v)
+}
+
+test "a theme has its own colours, and a colour of one's own makes it custom" {
+    let a = Appearance {}
+    assert a.colours() == colours_of(FIRST) && a.sane() == a
+    for t in 0..8u32 { a.use_theme(t); assert a.theme == t && !a.custom && a.colours() == colours_of(t) && a.sane() == a }
+    a.use_colours(a.colours().with(.Accent, 0x12345678))
+    assert a.theme == CUSTOM && a.custom && a.accent == 0x345678 && a.halo == colours_of(7).halo && a.sane() == a
+    a.use_theme(99)
+    assert a.theme == CUSTOM
+}
+
+test "colours are read as people write them" {
+    assert read_hex("#D61F2C") == .Some(0xd61f2c) && read_hex(" d61f2c ") == .Some(0xd61f2c) && read_hex("4CB8ff") == .Some(0x4cb8ff)
+    for bad in ["", "#", "d61f2", "d61f2c0", "#d61f2g", "##61f2c", "red"] { assert read_hex(bad) == .None }
+    for t in 0..8u32 { for s in SLOTS { let c = colours_of(t).at(s); assert read_hex(hex_name(c)) == .Some(c) } }
+}

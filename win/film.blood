@@ -1,0 +1,141 @@
+/// A saved clip's pictures, one after the other, decoded on the graphics card.
+namespace win
+
+priv const FIRST_VIDEO: u64 = 0xffff_fffc
+priv const ALL_STREAMS: u64 = 0xffff_fffe
+/// What `ReadSample` says beside a sample.
+priv const READ_ERROR: u32 = 1
+priv const READ_END: u32 = 2
+/// `DXGI_FORMAT_R8_UNORM` and `DXGI_FORMAT_R8G8_UNORM`: the two halves of NV12.
+priv const R8: u32 = 61
+priv const RG8: u32 = 49
+
+pub struct Film {
+    gpu: Gpu, reader: u64, manager: u64, scratch: u64
+    /// The picture on show, and its brightness and its colours for shaders.
+    picture: u64, light: u64, colours: u64
+    /// Where pictures go that were decoded without the graphics card.
+    loose: u64 = 0
+    w: u32, h: u32
+}
+
+/// Opens the clip at `path`, whose pictures are `w` by `h`.
+pub fn Film.open(gpu: Gpu, path: str, w: u32, h: u32) -> Film needs { Os, std.Unsafe } fails { Error } {
+    let token: u32 = 0
+    let manager: u64 = 0
+    ok(Api.mf_create_dxgi_manager(mut token, mut manager), "MFCreateDXGIDeviceManager")?
+    ok(Call.i2(method(manager, IMFDXGIDeviceManager_ResetDevice), manager, gpu.device, token.to_u64()), "share the graphics device")?
+    let attrs: u64 = 0
+    ok(Api.mf_create_attributes(mut attrs, 1), "MFCreateAttributes")?
+    let _ = set_unknown(attrs, MF_SOURCE_READER_D3D_MANAGER, manager)
+    let reader: u64 = 0
+    let hr = Api.mf_create_reader(wide(path).view_of(), attrs, mut reader)
+    release(attrs)
+    ok(hr, "open the clip")?
+    let _ = Call.i2(method(reader, IMFSourceReader_SetStreamSelection), reader, ALL_STREAMS, 0)
+    ok(Call.i2(method(reader, IMFSourceReader_SetStreamSelection), reader, FIRST_VIDEO, 1), "find the clip's video")?
+    let t = media_type()?
+    let _ = set_guid(t, MF_MT_MAJOR_TYPE, MFMediaType_Video)
+    let _ = set_guid(t, MF_MT_SUBTYPE, MFVideoFormat_NV12)
+    let hr = Call.i3(method(reader, IMFSourceReader_SetCurrentMediaType), reader, FIRST_VIDEO, 0, t)
+    release(t)
+    ok(hr, "read this clip's video on this computer")?
+    let picture = gpu.texture(w, h, FORMAT_NV12, 8, false)?
+    Film { gpu, reader, manager, picture, w, h, light: gpu.half(picture, R8)?, colours: gpu.half(picture, RG8)?, scratch: zalloc(64) }
+}
+
+/// The part of an NV12 texture that has this format.
+priv fn Gpu.half(g: Gpu, texture: u64, format: u32) -> u64 needs { Os, std.Unsafe } fails { Error } {
+    let d = zalloc(24)
+    let fields: [u32; 4] = [format, 4, 0, 1]
+    for i in 0..4u64 { wr32(d, i * 4, fields[i]) }
+    let out: u64 = 0
+    let hr = Call.out3(method(g.device, ID3D11Device_CreateShaderResourceView), g.device, texture, d, mut out)
+    Api.mem_free(d)
+    ok(hr, "CreateShaderResourceView")?
+    out
+}
+
+/// Reads the next picture and gives its time in the file, or nothing after the last.
+pub fn Film.next(mut f: Film) -> Option<i64> needs { Os, std.Unsafe } fails { Error } {
+    let s = f.scratch
+    // A sample may be missing where the format changes.
+    for _ in 0..1000u64 {
+        for i in 0..4u64 { wr64(s, i * 8, 0) }
+        ok(Call.i6(method(f.reader, IMFSourceReader_ReadSample), f.reader, FIRST_VIDEO, 0, s, s + 8, s + 16, s + 24), "read the clip's pictures")?
+        let said = rd32(s, 8)
+        let at = rd64(s, 16).to_i64()
+        let sample = rd64(s, 24)
+        if sample != 0 {
+            defer release(sample)
+            f.show(sample)?
+            return .Some(at)
+        }
+        if said & READ_ERROR != 0 { break }
+        if said & READ_END != 0 { return .None }
+    }
+    fail Error { what: "read the clip's pictures", hr: 0x8000_4005u32 }
+}
+
+/// Turns a decoded sample into the picture.
+priv fn Film.show(mut f: Film, sample: u64) needs { Os, std.Unsafe } fails { Error } {
+    let buffer: u64 = 0
+    ok(Call.out2(method(sample, IMFSample_GetBufferByIndex), sample, 0, mut buffer), "read a picture")?
+    let there = query(buffer, IID_IMFDXGIBuffer)
+    release(buffer)
+    if there == 0 { return f.lift(sample)? }
+    defer release(there)
+    let texture: u64 = 0
+    ok(Call.guid_out(method(there, IMFDXGIBuffer_GetResource), there, [IID_ID3D11Texture2D], mut texture), "read a picture")?
+    defer release(texture)
+    wr64(f.scratch, 32, 0)
+    let _ = Call.i1(method(there, IMFDXGIBuffer_GetSubresourceIndex), there, f.scratch + 32)
+    // Decoders keep their pictures in one texture, as slices of it.
+    f.take(texture, rd32(f.scratch, 32))
+}
+
+/// Copies one of a texture's pictures, without the rows that decoders add below.
+priv fn Film.take(f: Film, texture: u64, slice: u32) needs { Os, std.Unsafe } {
+    let all: [u32; 6] = [0, 0, 0, f.w, f.h, 1]
+    for i in 0..6u64 { wr32(f.scratch, i * 4, all[i]) }
+    let c = f.gpu.context
+    let _ = Call.i8(method(c, ID3D11DeviceContext_CopySubresourceRegion), c, f.picture, 0, 0, 0, 0, texture, slice.to_u64(), f.scratch)
+}
+
+/// The same for one that was decoded by the processor.
+priv fn Film.lift(mut f: Film, sample: u64) needs { Os, std.Unsafe } fails { Error } {
+    let bytes = sample_bytes(sample, f.scratch + 40)?
+    let t: u64 = 0
+    ok(Call.out2(method(f.reader, IMFSourceReader_GetCurrentMediaType), f.reader, FIRST_VIDEO, mut t), "read the clip's format")?
+    let _ = Call.guid_1(method(t, IMFAttributes_GetUINT64), t, [MF_MT_FRAME_SIZE], f.scratch + 40)
+    release(t)
+    let (h, w) = (rd32(f.scratch, 40), rd32(f.scratch, 44))
+    let row = if h == 0 { 0 } else { bytes.len() * 2 / 3 / h.to_u64() }
+    if w < f.w || h < f.h || row < w.to_u64() { fail Error { what: "read the clip's format", hr: 0x8000_4005u32 } }
+    if f.loose == 0 { f.loose = f.gpu.texture(w, h, FORMAT_NV12, BIND_TARGET, false)? }
+    let p = zalloc(bytes.len())
+    let _ = Api.copy_in(p, bytes.view_of(), bytes.len())
+    let c = f.gpu.context
+    let _ = Call.i6(method(c, ID3D11DeviceContext_UpdateSubresource), c, f.loose, 0, 0, p, row, 0)
+    Api.mem_free(p)
+    f.take(f.loose, 0)
+}
+
+pub fn Film.close(f: Film) needs { Os, std.Unsafe } {
+    release(f.reader)
+    release(f.light)
+    release(f.colours)
+    release(f.picture)
+    release(f.loose)
+    release(f.manager)
+    Api.mem_free(f.scratch)
+}
+
+/// No longer goes ahead of a game and the recorder, but is on a par with other programs: behind them it would
+/// hardly get on while one of them is busy.
+pub fn Gpu.step_back(g: Gpu) needs { Os, std.Unsafe } {
+    let dxgi = query(g.device, IID_IDXGIDevice)
+    if dxgi == 0 { return }
+    let _ = Call.i1(method(dxgi, IDXGIDevice_SetGPUThreadPriority), dxgi, 0)
+    release(dxgi)
+}

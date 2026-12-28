@@ -1,0 +1,108 @@
+/// The sound in a file of any kind that Windows can play, also in a video.
+namespace win
+
+priv const FIRST_AUDIO: u64 = 0xffff_fffd
+
+/// Reads at most `seconds` of a file's sound as one channel of samples from -1 to 1, and says how many there are a second.
+pub fn read_sound(path: str, seconds: u32) -> (Vec<f32>, u32) needs { Os, std.Unsafe } fails { Error } {
+    // MFSTARTUP_LITE, for as long as the program runs.
+    ok(Api.mf_startup(MF_VERSION, 1), "MFStartup")?
+    let reader: u64 = 0
+    ok(Api.mf_create_reader(wide(path).view_of(), 0, mut reader), "open this file")?
+    defer release(reader)
+    let _ = Call.i2(method(reader, IMFSourceReader_SetStreamSelection), reader, ALL_STREAMS, 0)
+    ok(Call.i2(method(reader, IMFSourceReader_SetStreamSelection), reader, FIRST_AUDIO, 1), "find sound in this file")?
+    // Decoders give one or the other.
+    let hr: i32 = 0
+    for kind in [MFAudioFormat_Float, MFAudioFormat_PCM] {
+        let t = media_type()?
+        let _ = set_guid(t, MF_MT_MAJOR_TYPE, MFMediaType_Audio)
+        let _ = set_guid(t, MF_MT_SUBTYPE, kind)
+        hr = Call.i3(method(reader, IMFSourceReader_SetCurrentMediaType), reader, FIRST_AUDIO, 0, t)
+        release(t)
+        if hr >= 0 { break }
+    }
+    ok(hr, "read this file's sound")?
+    let s = zalloc(64)
+    defer Api.mem_free(s)
+    let out: Vec<f32> = []
+    let shape = Shape {}
+    let known = false
+    loop {
+        for i in 0..4u64 { wr64(s, i * 8, 0) }
+        ok(Call.i6(method(reader, IMFSourceReader_ReadSample), reader, FIRST_AUDIO, 0, s, s + 8, s + 16, s + 24), "read this file's sound")?
+        let said = rd32(s, 8)
+        let sample = rd64(s, 24)
+        // It is only certain once there is some, and may change on the way.
+        if !known || said & READ_CHANGED != 0 {
+            let now = shape_of(reader, s + 32)?
+            if known && now.rate != shape.rate { if sample != 0 { release(sample) }; break }
+            shape = now
+            known = true
+        }
+        if sample != 0 {
+            defer release(sample)
+            shape.mix(sample_bytes(sample, s + 40)?, mut out)
+        }
+        if said & READ_ERROR != 0 { fail Error { what: "read this file's sound", hr: 0x8000_4005u32 } }
+        if said & READ_END != 0 || out.len() >= shape.rate.to_u64() * seconds.to_u64() { break }
+    }
+    (move out, shape.rate)
+}
+
+priv const READ_CHANGED: u32 = 0x20
+
+/// How samples lie in memory.
+@derive(Copy) priv struct Shape { rate: u32 = 0, channels: u64 = 1, bits: u32 = 16, float: bool = false }
+
+priv fn shape_of(reader: u64, scratch: u64) -> Shape needs { Os, std.Unsafe } fails { Error } {
+    let t: u64 = 0
+    ok(Call.out2(method(reader, IMFSourceReader_GetCurrentMediaType), reader, FIRST_AUDIO, mut t), "read this file's format")?
+    defer release(t)
+    let bits = number_of(t, MF_MT_AUDIO_BITS_PER_SAMPLE, scratch)
+    let shape = Shape { rate: number_of(t, MF_MT_AUDIO_SAMPLES_PER_SECOND, scratch), channels: number_of(t, MF_MT_AUDIO_NUM_CHANNELS, scratch).to_u64(), bits, float: bits == 32 && is_float(t) }
+    if shape.rate < 8000 || shape.rate > 400_000 || shape.channels == 0 || shape.channels > 16 || !(bits == 8 || bits == 16 || bits == 24 || bits == 32) { fail Error { what: "read this file's format", hr: 0x8000_4005u32 } }
+    shape
+}
+
+priv fn number_of(t: u64, key: Guid, scratch: u64) -> u32 needs { Os, std.Unsafe } {
+    wr32(scratch, 0, 0)
+    let _ = Call.guid_1(method(t, IMFAttributes_GetUINT32), t, [key], scratch)
+    rd32(scratch, 0)
+}
+
+priv fn is_float(t: u64) -> bool needs { Os, std.Unsafe } {
+    let g = zalloc(16)
+    defer Api.mem_free(g)
+    Call.guid_1(method(t, IMFAttributes_GetGUID), t, [MF_MT_SUBTYPE], g) >= 0 && rd64(g, 0) == MFAudioFormat_Float.lo && rd64(g, 8) == MFAudioFormat_Float.hi
+}
+
+priv fn signed(raw: u32) -> f32 { let n = raw.to_i64(); ((if n >= 0x8000_0000 { n - 0x1_0000_0000 } else { n }).to_f64() / 2_147_483_648.0).to_f32() }
+
+/// Adds what `d` holds, all channels in one.
+priv fn Shape.mix(h: Shape, d: [u8], mut out: Vec<f32>) {
+    let each = (h.bits / 8).to_u64()
+    let frame = each * h.channels
+    for f in 0..d.len() / frame {
+        let sum: f32 = 0.0
+        for c in 0..h.channels {
+            let at = f * frame + c * each
+            let raw: u32 = 0
+            // Whole numbers go to the top, so that their sign is where it is in 32 bits. 8 bits have none.
+            for i in 0..each { raw |= d[at + i].to_u32() << (32 - h.bits + i.to_u32() * 8) }
+            let v = if h.float { f32.from_bits(raw) } else { signed(if h.bits == 8 { raw ^ 0x8000_0000 } else { raw }) }
+            if v == v { sum += std.num.clamp(v, -8.0, 8.0) }
+        }
+        out.push(sum / h.channels.to_f32())
+    }
+}
+
+priv fn one(h: Shape, d: [u8]) -> Vec<f32> { let out: Vec<f32> = []; h.mix(d, mut out); out }
+
+test "samples of every size are read" {
+    assert one(Shape {}, [0, 0x40, 0, 0xc0]) == [0.5f32, -0.5]
+    assert one(Shape { channels: 2 }, [0, 0x40, 0, 0x20]) == [0.375f32]
+    assert one(Shape { bits: 8 }, [0x80, 0xc0, 0x40]) == [0.0f32, 0.5, -0.5]
+    assert one(Shape { bits: 24 }, [0, 0, 0x40, 0, 0, 0xc0]) == [0.5f32, -0.5]
+    assert one(Shape { bits: 32, float: true }, [0, 0, 0, 0x3f, 0, 0, 0xc0, 0x7f]) == [0.5f32, 0.0]
+}

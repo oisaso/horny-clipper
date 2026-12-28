@@ -1,0 +1,264 @@
+/// Motion blur for a clip that is already saved. What was recorded stays as it is: the blurred clip is a new
+/// one beside it, with the same sound, and is made from it again when another strength is wanted.
+namespace library
+
+pub const BLURS: [str; 4] = ["Off", "Light", "Medium", "Strong"]
+priv const ENDINGS: [str; 4] = ["", " light blur", " medium blur", " strong blur"]
+
+/// The clip whose blur is being chosen, the one without that it is made from, which may be the same, and
+/// how much it has now. `had` is what was recorded into that one, as a shutter. `old` is one that would be better
+/// if it were made again.
+pub struct Smear { pub path: str, pub origin: str, pub level: u32, pub had: i64 = 0, pub old: bool = false }
+
+/// `a.mp4` to `a strong blur.mp4`.
+pub fn blurred_name(origin: str, level: u32) -> str { "${origin[0..origin.len() - 4]}${ENDINGS[std.num.min(level, 3).to_u64()]}.mp4" }
+
+/// What a clip with such a name was made from, and how much blur it got. Any other is its own.
+pub fn blur_in(path: str) -> (str, u32) {
+    if path.len() < 4 { return (path.clone(), 0) }
+    let base = path[0..path.len() - 4]
+    for level in 1..4u32 {
+        let e = ENDINGS[level.to_u64()]
+        if base.ends_with(e) { return ("${base[0..base.len() - e.len()]}${path[path.len() - 4..path.len()]}", level) }
+    }
+    (path.clone(), 0)
+}
+
+/// How much blur a clip says it has.
+priv fn noted(path: str) -> Option<u32> needs { std.sys.Fs } {
+    try {
+        let fd = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        clip.read_blur(read_moov(fd)?)
+    } catch { std.sys.IoError { .. } | clip.BadMovie { .. } => .None }
+}
+
+/// Whether a blurred clip is there that is as good as one made now. Up to 0.1.17 they did not say how much blur
+/// they have, and had so much of it that they looked as if they lagged.
+pub fn is_made(path: str) -> bool needs { std.sys.Fs } { noted(path).is_some() }
+
+/// The blur that was recorded into a clip, when it was set to `old` before clips said it themselves.
+priv fn recorded(path: str, old: u32) -> i64 needs { std.sys.Fs } {
+    clip.shutter_in(noted(path), if last_part(win.folder_of(path)) == "Desktop" { 0 } else { old })
+}
+
+/// The same as far as it is there: without the clip it was made from, a clip is all there is.
+pub fn smear_of(path: str, old: u32) -> Smear needs { std.sys.Fs } {
+    let (origin, level) = blur_in(path)
+    if level > 0 && try { std.sys.Fs.exists(origin)? } catch { std.sys.IoError { .. } => false } { let had = recorded(origin, old); return Smear { path: path.clone(), origin, level, had, old: !is_made(path) } }
+    Smear { path: path.clone(), origin: path.clone(), level: 0, had: recorded(path, old) }
+}
+
+/// How many pictures a second a clip has where it moves. One that stands still has few of them.
+priv fn rate_of(times: [i64]) -> u32 {
+    let gaps: Vec<i64> = []
+    for i in 1..times.len() { if times[i] > times[i - 1] { gaps.push(times[i] - times[i - 1]) } }
+    if gaps.len() == 0 { return 60 }
+    gaps.sort_by_key({ g => g })
+    let gap = gaps[gaps.len() / 10]
+    std.num.clamp((clip.SECOND + gap / 2) / gap, 10, 240).to_u32()
+}
+
+/// As sharp as clips are recorded at most.
+priv const SHARP: f64 = 32.0
+/// Pictures the encoder may hold. It has eight places for them.
+priv const HELD: u64 = 5
+/// More than it ever holds.
+priv const SURE: u64 = 1000
+
+/// Why there is no blurred clip.
+pub struct NoBlur { pub why: str }
+
+/// Saves `path` with blur as `to`. `progress` gets how much is done, in percent, and stops it with false.
+pub fn blur_clip(path: str, to: str, level: u32, had: i64, progress: |u64| -> bool) needs { win.Os, std.Unsafe, std.sys.Fs } fails { NoBlur } {
+    // Under other names until it is whole, so that no list of clips takes half of one.
+    let frames = "${to}.frames"
+    let part = "${to}.part"
+    let why = try { make(path, frames, part, level, had, progress)?; std.sys.Fs.rename(part, to)?; "" } catch {
+        win.Error { what, .. } => "Could not ${what}"
+        clip.BadMovie { why } => "This clip cannot be blurred: ${why}"
+        std.sys.IoError { .. } => "Could not write the blurred clip. Is the drive full?"
+        NoBlur { why } => why
+    }
+    for p in [frames, part] { let _ = try { std.sys.Fs.remove(p)?; true } catch { std.sys.IoError { .. } => false } }
+    if why.len() > 0 { fail NoBlur { why } }
+}
+
+priv fn make(path: str, frames: str, part: str, level: u32, had: i64, progress: |u64| -> bool) needs { win.Os, std.Unsafe, std.sys.Fs } fails { NoBlur, win.Error, clip.BadMovie, std.sys.IoError } {
+    let source = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move source)
+    let bytes = std.sys.Fs.stat(path)?.len
+    let m = clip.parse(read_moov(source)?)?
+    {
+        let out = std.sys.Fs.open(frames, .Truncate)?
+        defer std.sys.Fs.close_quiet(move out)
+        expose(path, bytes, mut m, out, clip.shutter_more(level, had), progress)?
+    }
+    m.blur = .Some(level)
+    let blurred = std.sys.Fs.open(frames, .Read)?
+    defer std.sys.Fs.close_quiet(move blurred)
+    let order = m.order()
+    let out = std.sys.Fs.open(part, .Truncate)?
+    defer std.sys.Fs.close_quiet(move out)
+    std.sys.Fs.write_all(out, m.header(order))?
+    for p in order {
+        let c = m.streams[p.stream].chunks[p.chunk]
+        std.sys.Fs.write_all(out, if p.stream == 0 { read_part(blurred, c.offset, c.bytes)? } else { read_part(source, c.offset, c.bytes)? })?
+    }
+}
+
+/// The new pictures so far, whose bytes are in a file of `size` by now.
+priv struct Reel { chunks: Vec<clip.Chunk> = [], params: Vec<Vec<u8>> = [], got: u64 = 0, size: u64 = 0 }
+
+priv fn Reel.take(mut r: Reel, done: Vec<win.Packet>, codec: clip.Codec, start: i64, out: std.os.Fd) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for p in done {
+        r.got += 1
+        let bytes: Vec<u8> = Vec.with_capacity(p.bytes.len())
+        clip.append_frame(p.bytes, codec, mut bytes, mut r.params)
+        if bytes.len() == 0 { continue }
+        std.sys.Fs.write_all(out, bytes)?
+        let at = start + p.at
+        if p.key || r.chunks.len() == 0 { r.chunks.push(clip.Chunk { start: at, samples: [], bytes: 0, offset: r.size }) }
+        let last = r.chunks.len() - 1
+        r.chunks[last].samples.push(clip.Sample { at, size: bytes.len().to_u32() })
+        r.chunks[last].bytes += bytes.len()
+        r.size += bytes.len()
+    }
+}
+
+/// Puts blurred pictures in the place of the film's own. Their bytes go to `out`.
+priv fn expose(path: str, bytes: u64, mut m: clip.Movie, out: std.os.Fd, shutter: i64, progress: |u64| -> bool) needs { win.Os, std.Unsafe, std.sys.Fs } fails { NoBlur, win.Error, std.sys.IoError } {
+    let (w, h) = (m.streams[0].width, m.streams[0].height)
+    let times: Vec<i64> = []
+    for c in m.streams[0].chunks { for s in c.samples { times.push(s.at) } }
+    if times.len() == 0 || w < 64 || h < 64 { fail NoBlur { why: "There is no picture in this clip" } }
+    let fps = rate_of(times)
+    let step = clip.SECOND / fps.to_i64()
+    // Half before each picture and half after, so that the picture and the sound stay together.
+    let half = step * shutter / 200
+    let length = std.num.max(times[times.len() - 1] - times[0], step)
+    // Never less than it had.
+    let had = (bytes.to_f64() * 80.0 / length.to_f64()).ceil().to_u32()
+
+    let gpu = win.Gpu.open()?
+    defer gpu.close()
+    gpu.step_back()
+    let codec = m.streams[0].codec
+    let mbps = std.num.clamp(std.num.max(clip.bitrate(w, h, fps, codec, SHARP), had), 2, 150)
+    let first = try { Result<win.Encoder, win.Error>.Ok(win.Encoder.open(gpu, w, h, fps, mbps, codec, 0)?) } catch { win.Error { what, hr } => .Err(win.Error { what, hr }) }
+    // A clip from another computer may be in a format that this one cannot make.
+    let encoder = match move first {
+        .Ok(e) => e
+        .Err(e) => {
+            if codec == .H264 { fail e }
+            codec = .H264
+            win.Encoder.open(gpu, w, h, fps, std.num.clamp(std.num.max(clip.bitrate(w, h, fps, codec, SHARP), had), 2, 150), codec, 0)?
+        }
+    }
+    defer encoder.close()
+    let film = win.Film.open(gpu, path, w, h)?
+    defer film.close()
+    let blur = win.Blur.open(gpu, w, h, fps, encoder.surfaces())?
+    defer blur.close()
+
+    let reel = Reel {}
+    // When each picture is shown, from the first on.
+    let at: Vec<i64> = []
+    let zero: i64 = 0
+    // How far the camera had turned at each of them, as far as the graphics card has been asked.
+    let turned: Vec<(f32, f32)> = []
+    let turns: Vec<(f32, f32, f32)> = []
+    let (before, after) = (half + step * clip.LEEWAY / 100, step * clip.AROUND)
+    let from: u64 = 0
+    let ended = false
+    let k: u64 = 0
+    let last: u64 = 0
+    loop {
+        // Everything that says where this picture should have been, or is to be seen while its shutter is open.
+        while !ended && (k >= turned.len() || at[turned.len() - 1] < at[k] + after) {
+            if film.next()? is .Some(t) {
+                if at.len() == 0 { zero = t }
+                let now = t - zero
+                blur.add_film(film, now, (if k < at.len() { at[k] } else { now }) - before)?
+                at.push(now)
+            } else { ended = true }
+            // The last ones may still be in the making.
+            while turns.len() + (if ended { 0 } else { 2 }) < at.len() { turns.push(if turns.len() > 0 { blur.turn(at[turns.len()]) } else { (0.0, 0.0, 0.0) }) }
+            while turned.len() + (if ended { 0 } else { 2 }) < turns.len() {
+                let i = turned.len()
+                let was: (f32, f32) = if i > 0 { turned[i - 1] } else { (0.0, 0.0) }
+                let by: (f32, f32) = if clip.is_turn(turns.view_of(), i) { (turns[i].0, turns[i].1) } else { (0.0, 0.0) }
+                turned.push((was.0 + by.0, was.1 + by.1))
+            }
+        }
+        if k >= at.len() { break }
+        settle(mut encoder, mut reel, codec, times[0], out, k, HELD, 2)?
+        while at[from] < at[k] - after - step && from < k { from += 1 }
+        let by = clip.evener(at[from..turned.len()], turned[from..turned.len()], at[k], step)
+        // Between these two is what is shown instead.
+        let next = if by > 0 { k + 1 } else { k }
+        let mid = at[k] + clip.whole_part(by, if next < turns.len() { turns[next].2 } else { 1.0 })
+        if blur.draw(mid - half, mid + half, step, encoder.next())? { last = encoder.next() }
+        encoder.send(last, at[k], step)?
+        k += 1
+        if !progress(std.num.min(k * 100 / times.len(), 99)) { fail NoBlur { why: "Stopped. The clip is as it was." } }
+    }
+    if k != times.len() { fail NoBlur { why: "Could not read all of this clip" } }
+    settle(mut encoder, mut reel, codec, times[0], out, k, SURE, 0)?
+    encoder.drain()
+    settle(mut encoder, mut reel, codec, times[0], out, k, 1, 0)?
+    m.streams[0].config = codec.config(reel.params)
+    m.streams[0].codec = codec
+    m.streams[0].chunks = std.mem.take(mut reel.chunks)
+}
+
+/// Waits until the encoder holds less than `most` of the `sent` pictures, and at most `queued` wait for it.
+priv fn settle(mut e: win.Encoder, mut r: Reel, codec: clip.Codec, start: i64, out: std.os.Fd, sent: u64, most: u64, queued: u64) needs { win.Os, std.Unsafe, std.sys.Fs } fails { win.Error, std.sys.IoError } {
+    let since = win.now()
+    // Sleeping takes fifteen milliseconds at the least, which would be most of the time this takes.
+    let timer = win.Api.create_timer(0, 0, 2, 0x1f_0003)
+    defer { let _ = win.Api.close(timer) }
+    loop {
+        let before = r.got
+        r.take(e.poll()?, codec, start, out)?
+        if sent - r.got < most && e.waiting() <= queued { return }
+        if r.got != before { since = win.now(); continue }
+        // A game may keep the graphics card for itself for a while, but not for this long.
+        if win.now() - since > 60 * clip.SECOND { fail win.Error { what: "get the pictures from the graphics card", hr: 0x8000_4005u32 } }
+        let half_ms: i64 = -5000
+        let _ = win.Api.set_timer(timer, mut half_ms, 0, 0, 0, 0)
+        let _ = win.Api.wait(timer, 15)
+    }
+}
+
+/// Blurs clips until the window closes.
+pub fn smear(d: Desk) needs { win.Os, std.Unsafe, std.sys.Fs } {
+    let _ = win.Api.co_initialize(0, 0)
+    let _ = win.Api.mf_startup(win.MF_VERSION, 1)
+    // The game comes first.
+    let _ = win.Api.thread_priority(win.Api.current_thread(), -2)
+    loop {
+        let (next, quit) = d.inbox.with { mut i => i.blurring = i.smearing.is_some() && !i.quit; (std.mem.take(mut i.smearing), i.quit) }
+        if quit { return }
+        let .Some(s) = next else { let _ = win.Api.wait(d.smear, 60_000); continue }
+        let to = blurred_name(s.origin, s.level)
+        let done = try {
+            blur_clip(s.origin, to, s.level, s.had, { n => d.inbox.with { mut i => i.smeared = n; !i.quit && !i.enough } })?
+            Done.Blurred { path: to, origin: s.origin.clone(), level: s.level }
+        } catch { NoBlur { why } => .Unblurred(why) }
+        let slot = Option<Done>.Some(move done)
+        d.inbox.with { mut i => i.blurring = false; if std.mem.take(mut slot) is .Some(r) { i.done.push(move r) } }
+    }
+}
+
+test "a blurred clip is named after what it was made from" {
+    for level in 1..4u32 { assert blur_in(blurred_name("C:\\V\\Game\\Game 1.mp4", level)) == ("C:\\V\\Game\\Game 1.mp4", level) }
+    assert blurred_name("C:\\a.mp4", 3) == "C:\\a strong blur.mp4" && blurred_name("C:\\a.mp4", 0) == "C:\\a.mp4"
+    assert blur_in("C:\\a.mp4") == ("C:\\a.mp4", 0) && blur_in("C:\\a strong blur trim.mp4").1 == 0 && blur_in("").1 == 0
+}
+
+test "a clip's rate is that of the parts that move" {
+    let times: Vec<i64> = [i * clip.SECOND / 2 for i in 0..40i64]
+    for i in 1..40i64 { times.push(39 * clip.SECOND / 2 + i * 166_666) }
+    assert rate_of(times) == 60 && rate_of([0]) == 60 && rate_of([0, 333_333, 666_666]) == 30 && rate_of([5, 5, 5]) == 60
+}

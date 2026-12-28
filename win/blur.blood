@@ -1,0 +1,399 @@
+/// Motion blur on the graphics card. Screens show too few pictures for a smooth blur, so what was
+/// between them is made up from how things moved: `tools/blur.hlsl` has the arithmetic.
+namespace win
+
+priv const R16F: u32 = 54
+priv const RGBA16F: u32 = 10
+/// Pictures kept at most. Memory is only taken for as many as are needed.
+priv const KEPT: u64 = 24
+
+/// A texture that can be drawn to and read from.
+@derive(Copy) priv struct Sheet { texture: u64, read: u64, draw: u64, w: u32, h: u32 }
+
+/// A captured picture, smaller ones of its brightness, and how things moved since the one before (`fine` is that
+/// again, exact to where things end).
+@derive(Copy) priv struct Shown {
+    at: i64
+    picture: Sheet
+    light: [Sheet; 5]
+    /// Two of them without what changes slowly from place to place.
+    edges: [Sheet; 2]
+    moves: Sheet
+    fine: Sheet
+    passing: Sheet
+    camera: Sheet
+    /// The camera's turn again, where the processor can read it.
+    told: u64
+}
+
+priv enum Look { Take, Light, Halve, Search, Refine, Fill, Agree, Edges, Pan, Wide, Camera, Passing, Torn, Blend, Finish, Sharpen, Develop }
+
+pub struct Blur {
+    gpu: Gpu
+    w: u32
+    h: u32
+    vertex: u64
+    shaders: Vec<u64>
+    sampler: u64
+    adder: u64
+    numbers: u64
+    scratch: u64
+    raw: Sheet
+    sum: Sheet
+    done: Sheet
+    rough: [Sheet; 4]
+    /// How well the turns that may be explain the picture, and the best so far.
+    turns: [Sheet; 3]
+    best: [Sheet; 2]
+    kept: Vec<Shown> = []
+    free: Vec<Shown> = []
+    /// Fits a source into the raw picture, and the size of that source.
+    fit: Option<Scaler> = .None
+    fit_target: u64 = 0
+    /// Turns the finished picture into the encoder's colours.
+    out: Scaler
+    targets: Vec<u64> = []
+    /// The time of the only picture the last one was made of, or -1.
+    alone: i64 = -1
+    /// Whether the pictures kept know how things moved.
+    moves: bool = true
+}
+
+priv fn Gpu.sheet(g: Gpu, w: u32, h: u32, format: u32) -> Sheet needs { Os, std.Unsafe } fails { Error } {
+    let (w, h) = (std.num.max(w, 1), std.num.max(h, 1))
+    let texture = g.texture(w, h, format, 0x28, false)?
+    let read: u64 = 0
+    let draw: u64 = 0
+    ok(Call.out3(method(g.device, ID3D11Device_CreateShaderResourceView), g.device, texture, 0, mut read), "CreateShaderResourceView")?
+    ok(Call.out3(method(g.device, ID3D11Device_CreateRenderTargetView), g.device, texture, 0, mut draw), "CreateRenderTargetView")?
+    Sheet { texture, read, draw, w, h }
+}
+
+priv fn Sheet.close(s: Sheet) needs { Os, std.Unsafe } { for p in [s.read, s.draw, s.texture] { release(p) } }
+
+priv fn Shown.close(s: Shown) needs { Os, std.Unsafe } {
+    for l in s.light { l.close() }
+    for l in s.edges { l.close() }
+    for l in [s.picture, s.moves, s.fine, s.passing, s.camera] { l.close() }
+    release(s.told)
+}
+
+priv fn Gpu.shader(g: Gpu, code: [u8], slot: u64) -> u64 needs { Os, std.Unsafe } fails { Error } {
+    let p = zalloc(code.len())
+    let _ = Api.copy_in(p, code, code.len())
+    let out: u64 = 0
+    let hr = Call.out4(method(g.device, slot), g.device, p, code.len(), 0, mut out)
+    Api.mem_free(p)
+    ok(hr, "prepare motion blur on the graphics card")?
+    out
+}
+
+/// Blurs into `surfaces`, which are `w` by `h`.
+pub fn Blur.open(gpu: Gpu, w: u32, h: u32, fps: u32, surfaces: Vec<u64>) -> Blur needs { Os, std.Unsafe } fails { Error } {
+    let d = gpu.device
+    let scratch = zalloc(512)
+    let vertex = gpu.shader(SHADER_WHOLE, ID3D11Device_CreateVertexShader)?
+    let shaders: Vec<u64> = []
+    shaders.push(gpu.shader(SHADER_TAKE, ID3D11Device_CreatePixelShader)?)
+    shaders.push(gpu.shader(SHADER_LIGHT, ID3D11Device_CreatePixelShader)?)
+    shaders.push(gpu.shader(SHADER_HALVE, ID3D11Device_CreatePixelShader)?)
+    shaders.push(gpu.shader(SHADER_SEARCH, ID3D11Device_CreatePixelShader)?)
+    shaders.push(gpu.shader(SHADER_REFINE, ID3D11Device_CreatePixelShader)?)
+    shaders.push(gpu.shader(SHADER_FILL, ID3D11Device_CreatePixelShader)?)
+    shaders.push(gpu.shader(SHADER_AGREE, ID3D11Device_CreatePixelShader)?)
+    shaders.push(gpu.shader(SHADER_EDGES, ID3D11Device_CreatePixelShader)?)
+    shaders.push(gpu.shader(SHADER_PAN, ID3D11Device_CreatePixelShader)?)
+    shaders.push(gpu.shader(SHADER_WIDE, ID3D11Device_CreatePixelShader)?)
+    shaders.push(gpu.shader(SHADER_CAMERA, ID3D11Device_CreatePixelShader)?)
+    shaders.push(gpu.shader(SHADER_PASSING, ID3D11Device_CreatePixelShader)?)
+    shaders.push(gpu.shader(SHADER_TORN, ID3D11Device_CreatePixelShader)?)
+    shaders.push(gpu.shader(SHADER_BLEND, ID3D11Device_CreatePixelShader)?)
+    shaders.push(gpu.shader(SHADER_FINISH, ID3D11Device_CreatePixelShader)?)
+    shaders.push(gpu.shader(SHADER_SHARPEN, ID3D11Device_CreatePixelShader)?)
+    shaders.push(gpu.shader(SHADER_DEVELOP, ID3D11Device_CreatePixelShader)?)
+
+    // Smooth between texels, and the edge's colour beyond the edge.
+    let one: f32 = 1.0
+    let fields: [u32; 13] = [0x15, 3, 3, 3, 0, 1, 1, 0, 0, 0, 0, 0, one.to_bits()]
+    for i in 0..13u64 { wr32(scratch, i * 4, fields[i]) }
+    let sampler: u64 = 0
+    ok(Call.out2(method(d, ID3D11Device_CreateSamplerState), d, scratch, mut sampler), "CreateSamplerState")?
+    // Adds to what is there.
+    for i in 0..66u64 { wr32(scratch, i * 4, 0) }
+    let fields: [u32; 8] = [1, 2, 2, 1, 2, 2, 1, 15]
+    for i in 0..8u64 { wr32(scratch, 8 + i * 4, fields[i]) }
+    let adder: u64 = 0
+    ok(Call.out2(method(d, ID3D11Device_CreateBlendState), d, scratch, mut adder), "CreateBlendState")?
+    let fields: [u32; 6] = [48, 0, 4, 0, 0, 0]
+    for i in 0..6u64 { wr32(scratch, i * 4, fields[i]) }
+    let numbers: u64 = 0
+    ok(Call.out3(method(d, ID3D11Device_CreateBuffer), d, scratch, 0, mut numbers), "CreateBuffer")?
+
+    let out = Scaler.open(gpu, w, h, w, h, fps, true)?
+    let targets: Vec<u64> = []
+    for t in surfaces { targets.push(out.target(t)?) }
+    Blur {
+        gpu, w, h, vertex, shaders, sampler, adder, numbers, scratch, out, targets
+        raw: gpu.sheet(w, h, FORMAT_BGRA)?
+        sum: gpu.sheet(w, h, RGBA16F)?
+        done: gpu.sheet(w, h, FORMAT_BGRA)?
+        turns: [gpu.sheet(61, 17, RGBA16F)?, gpu.sheet(7, 7, RGBA16F)?, gpu.sheet(8, 1, RGBA16F)?]
+        best: [gpu.sheet(1, 1, RGBA16F)?, gpu.sheet(1, 1, RGBA16F)?]
+        rough: [gpu.sheet(w / 32, h / 32, RGBA16F)?, gpu.sheet(w / 16, h / 16, RGBA16F)?, gpu.sheet(w / 8, h / 8, RGBA16F)?, gpu.sheet(w / 8, h / 8, RGBA16F)?]
+    }
+}
+
+priv fn Blur.sheets(b: Blur) -> Shown needs { Os, std.Unsafe } fails { Error } {
+    let (g, w, h) = (b.gpu, b.w, b.h)
+    Shown {
+        at: 0
+        picture: g.sheet(w, h, FORMAT_BGRA)?
+        light: [g.sheet(w / 2, h / 2, R16F)?, g.sheet(w / 4, h / 4, R16F)?, g.sheet(w / 8, h / 8, R16F)?, g.sheet(w / 16, h / 16, R16F)?, g.sheet(w / 32, h / 32, R16F)?]
+        edges: [g.sheet(w / 8, h / 8, R16F)?, g.sheet(w / 16, h / 16, R16F)?]
+        moves: g.sheet(w / 8, h / 8, RGBA16F)?
+        fine: g.sheet(w / 4, h / 4, RGBA16F)?
+        passing: g.sheet(w / 32, h / 32, RGBA16F)?
+        camera: g.sheet(1, 1, RGBA16F)?
+        told: g.texture(1, 1, RGBA16F, 0, true)?
+    }
+}
+
+/// Draws all of `onto` with one of the shaders.
+priv fn Blur.pass(b: Blur, look: Look, onto: Sheet, from: [u64], step: [f32; 4], part: [f32; 4]) needs { Os, std.Unsafe } {
+    let c = b.gpu.context
+    let s = b.scratch
+    let (w, h) = (b.w.to_f32(), b.h.to_f32())
+    let size: [f32; 4] = [w, h, 1.0 / w, 1.0 / h]
+    for i in 0..4u64 { wr32(s, i * 4, size[i].to_bits()); wr32(s, 16 + i * 4, step[i].to_bits()); wr32(s, 32 + i * 4, part[i].to_bits()) }
+    let _ = Call.i6(method(c, ID3D11DeviceContext_UpdateSubresource), c, b.numbers, 0, 0, s, 0, 0)
+    wr64(s, 0, onto.draw)
+    let _ = Call.i3(method(c, ID3D11DeviceContext_OMSetRenderTargets), c, 1, s, 0)
+    let adds = look is .Blend
+    let _ = Call.i3(method(c, ID3D11DeviceContext_OMSetBlendState), c, if adds { b.adder } else { 0 }, 0, 0xffff_ffff)
+    let view_: [f32; 6] = [0.0, 0.0, onto.w.to_f32(), onto.h.to_f32(), 0.0, 1.0]
+    for i in 0..6u64 { wr32(s, i * 4, view_[i].to_bits()) }
+    let _ = Call.i2(method(c, ID3D11DeviceContext_RSSetViewports), c, 1, s)
+    for i in 0..5u64 { wr64(s, i * 8, if i < from.len() { from[i] } else { 0 }) }
+    let _ = Call.i3(method(c, ID3D11DeviceContext_PSSetShaderResources), c, 0, 5, s)
+    let ix: u64 = match look { .Take => 0, .Light => 1, .Halve => 2, .Search => 3, .Refine => 4, .Fill => 5, .Agree => 6, .Edges => 7, .Pan => 8, .Wide => 9, .Camera => 10, .Passing => 11, .Torn => 12, .Blend => 13, .Finish => 14, .Sharpen => 15, .Develop => 16 }
+    let _ = Call.i3(method(c, ID3D11DeviceContext_PSSetShader), c, b.shaders[ix], 0, 0)
+    let _ = Call.i2(method(c, ID3D11DeviceContext_Draw), c, 3, 0)
+}
+
+/// What every pass has in common.
+priv fn Blur.begin(b: Blur) needs { Os, std.Unsafe } {
+    let c = b.gpu.context
+    let _ = Call.i1(method(c, ID3D11DeviceContext_IASetPrimitiveTopology), c, 4)
+    let _ = Call.i3(method(c, ID3D11DeviceContext_VSSetShader), c, b.vertex, 0, 0)
+    wr64(b.scratch, 0, b.numbers)
+    let _ = Call.i3(method(c, ID3D11DeviceContext_PSSetConstantBuffers), c, 0, 1, b.scratch)
+    wr64(b.scratch, 0, b.sampler)
+    let _ = Call.i3(method(c, ID3D11DeviceContext_PSSetSamplers), c, 0, 1, b.scratch)
+}
+
+/// Lets go of the textures, which the scalers use next.
+priv fn Blur.end(b: Blur) needs { Os, std.Unsafe } { let c = b.gpu.context; let _ = Call.i0(method(c, ID3D11DeviceContext_ClearState), c) }
+
+/// Forgets the pictures: what comes next is of something else.
+pub fn Blur.forget(mut b: Blur) {
+    for s in b.kept { b.free.push(s) }
+    b.kept.clear()
+    b.alone = -1
+}
+
+/// Takes a captured picture. Older ones are let go once a picture that starts at `needed` can do without. Without
+/// `moves` nobody finds out how things moved, which is most of the work: then only whole pictures can be drawn.
+pub fn Blur.add(mut b: Blur, f: Frame, at: i64, needed: i64, moves: bool) needs { Os, std.Unsafe } fails { Error } {
+    // Nothing can be made up between one of these and one of those.
+    if moves != b.moves { b.forget(); b.moves = moves }
+    if !b.wants(at, needed) { return }
+    // A picture that fits as it is only has to be copied.
+    let same = f.w == b.w && f.h == b.h
+    let fits = same || if b.fit is .Some(s) { s.in_w == f.w && s.in_h == f.h } else { false }
+    if !fits {
+        b.drop_fit()
+        let s = Scaler.open(b.gpu, f.w, f.h, b.w, b.h, 60, false)?
+        b.fit = .Some(s)
+        b.fit_target = s.target(b.raw.texture)?
+    }
+    if same {
+        let c = b.gpu.context
+        let all: [u32; 6] = [0, 0, 0, b.w, b.h, 1]
+        for i in 0..6u64 { wr32(b.scratch, i * 4, all[i]) }
+        let _ = Call.i8(method(c, ID3D11DeviceContext_CopySubresourceRegion), c, b.raw.texture, 0, 0, 0, 0, f.texture, 0, b.scratch)
+    } else if b.fit is .Some(s) { s.draw(f.texture, b.fit_target)? }
+    b.keep(at)?
+}
+
+/// Takes the picture that a film shows now, which must be as large. The graphics card's scaler could turn its
+/// colours too, but nothing waits for that to be done, so now and then a picture would be the one before.
+pub fn Blur.add_film(mut b: Blur, f: Film, at: i64, needed: i64) needs { Os, std.Unsafe } fails { Error } {
+    if !b.wants(at, needed) { return }
+    let none: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    b.begin()
+    b.pass(.Develop, b.raw, [f.light, f.colours], none, none)
+    b.end()
+    b.keep(at)?
+    let s = b.kept[b.kept.len() - 1]
+    if b.kept.len() < 2 { return }
+    b.begin()
+    b.pass(.Torn, b.best[0], [s.moves.read, s.camera.read], none, none)
+    b.end()
+    let c = b.gpu.context
+    let _ = Call.i2(method(c, ID3D11DeviceContext_CopyResource), c, s.told, b.best[0].texture)
+}
+
+/// How far the camera turned from the picture before to the one of `at`, in pixels, and how much of the picture is
+/// torn between the two, up to 1. Waits for the graphics card, so it is better asked a few pictures later.
+pub fn Blur.turn(b: Blur, at: i64) -> (f32, f32, f32) needs { Os, std.Unsafe } {
+    let c = b.gpu.context
+    for i in 1..b.kept.len() {
+        if b.kept[i].at != at { continue }
+        let there = b.kept[i].told
+        if Call.i5(method(c, ID3D11DeviceContext_Map), c, there, 0, 1, 0, b.scratch) < 0 { return (0.0, 0.0, 1.0) }
+        let bits = rd32(rd64(b.scratch, 0), 0)
+        let rest = rd32(rd64(b.scratch, 0), 4)
+        let _ = Call.i2(method(c, ID3D11DeviceContext_Unmap), c, there, 0)
+        return (half(bits & 0xffff), half(bits >> 16), half(rest & 0xffff))
+    }
+    (0.0, 0.0, 1.0)
+}
+
+/// A number as the graphics card keeps it in sixteen bits. What is no number is 0.
+priv fn half(bits: u32) -> f32 {
+    let e = bits >> 10 & 31
+    let m = bits & 0x3ff
+    if e == 0 || e == 31 { return 0.0 }
+    let v = f32.from_bits((e + 112) << 23 | m << 13)
+    if bits & 0x8000 != 0 { 0.0 - v } else { v }
+}
+
+test "sixteen bits make a number" { assert half(0x3c00) == 1.0 && half(0xc000) == -2.0 && half(0x4940) == 10.5 && half(0) == 0.0 && half(0x7e00) == 0.0 }
+
+/// Makes room for a picture of `at`. False when there is none, or a later one is there.
+priv fn Blur.wants(mut b: Blur, at: i64, needed: i64) -> bool {
+    let n = b.kept.len()
+    if n > 0 && at <= b.kept[n - 1].at { return false }
+    b.drop_old(needed)
+    b.kept.len() < KEPT
+}
+
+/// Finds out how things moved from the last picture to the raw one, and keeps it.
+priv fn Blur.keep(mut b: Blur, at: i64) needs { Os, std.Unsafe } fails { Error } {
+    let new = try { b.free.pop()? } catch { std.NotFound { .. } => b.sheets()? }
+    new.at = at
+    let none: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    b.begin()
+    let n = b.kept.len()
+    if n == 0 || !b.moves {
+        b.pass(.Take, new.picture, [b.raw.read], none, none)
+        if b.moves { b.shrink(new) }
+    } else {
+        let old = b.kept[n - 1]
+        b.pass(.Take, new.picture, [b.raw.read, old.picture.read, old.camera.read], none, [0.0, 0.0, 0.0, 1.0])
+        b.shrink(new)
+        b.follow(old, new)
+        let r = b.rough
+        b.pass(.Search, r[0], [old.light[4].read, new.light[4].read], [32.0, 10.0, 1.0, 0.0], none)
+        let cam = new.camera.read
+        b.pass(.Refine, r[1], [old.light[3].read, new.light[3].read, r[0].read, cam, old.moves.read], [16.0, 4.0, 1.0, 0.2], none)
+        b.pass(.Refine, r[2], [old.light[2].read, new.light[2].read, r[1].read, cam, old.moves.read], [8.0, 0.0, 1.0, 0.4], none)
+        b.pass(.Refine, r[3], [old.light[1].read, new.light[1].read, r[2].read, cam, old.moves.read], [4.0, 0.0, 1.0, 0.2], none)
+        b.pass(.Fill, r[2], [r[3].read, cam], none, none)
+        b.pass(.Agree, new.moves, [r[2].read], none, none)
+        b.pass(.Sharpen, new.fine, [old.light[0].read, new.light[0].read, new.moves.read, cam], [2.0, 0.0, 1.5, 0.0], none)
+        b.pass(.Passing, new.passing, [new.moves.read, new.camera.read], none, none)
+    }
+    b.end()
+    b.kept.push(new)
+}
+
+priv fn Blur.shrink(b: Blur, new: Shown) needs { Os, std.Unsafe } {
+    let none: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    b.pass(.Light, new.light[0], [new.picture.read], none, none)
+    for i in 1..5u64 { b.pass(.Halve, new.light[i], [new.light[i - 1].read], none, none) }
+    for i in 0..2u64 { b.pass(.Edges, new.edges[i], [new.light[i + 2].read, new.light[4].read], none, none) }
+}
+
+/// Finds how the camera turned: in small pictures first, and closer in larger ones.
+priv fn Blur.follow(b: Blur, old: Shown, new: Shown) needs { Os, std.Unsafe } {
+    let none: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    let near: [f32; 4] = [1.0, 0.0, 0.0, 0.0]
+    b.pass(.Pan, b.turns[0], [old.edges[1].read, new.edges[1].read], [16.0, 30.0, 8.0, 1.0], none)
+    b.pass(.Camera, b.best[0], [b.turns[0].read], none, none)
+    b.pass(.Pan, b.turns[1], [old.edges[0].read, new.edges[0].read, b.best[0].read], [8.0, 3.0, 3.0, 2.0], near)
+    b.pass(.Camera, b.best[1], [b.turns[1].read], [8.0, 0.0, 0.0, 0.0], none)
+    b.pass(.Wide, b.turns[2], [old.edges[0].read, new.edges[0].read, b.best[1].read], none, none)
+    b.pass(.Camera, new.camera, [b.turns[2].read], none, none)
+}
+
+priv fn Blur.times(b: Blur) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for s in b.kept { out.push(s.at) }
+    out
+}
+
+priv fn Blur.drop_old(mut b: Blur, needed: i64) {
+    let n = clip.stale(b.times().view_of(), needed)
+    for i in 0..n { b.free.push(b.kept[i]) }
+    b.kept.drop_front(n)
+}
+
+/// Draws what was to be seen from `start` to `end`, or one picture when they are the same and `step` is the
+/// time between two, to surface `ix`. False when there is nothing, or
+/// nothing but what the last one showed.
+pub fn Blur.draw(mut b: Blur, start: i64, end: i64, step: i64, ix: u64) -> bool needs { Os, std.Unsafe } fails { Error } {
+    let parts: Vec<clip.Piece> = []
+    // Pictures kept without their movements can only be shown whole, also in the moment a game takes over.
+    if start == end || !b.moves {
+        let i = match clip.moment(b.times().view_of(), end, b.alone, step) { .Some(i) => i, .None => return false }
+        parts.push(clip.Piece { older: i, newer: i, from: 0.0, to: 1.0, weight: 1.0 })
+    } else { parts = clip.pieces(b.times().view_of(), start, end) }
+    if parts.len() == 0 { return false }
+    let alone = b.kept[parts[0].older].at
+    for p in parts { if p.older != p.newer || p.older != parts[0].older { alone = -1 } }
+    if alone >= 0 && alone == b.alone { return false }
+    let c = b.gpu.context
+    for i in 0..2u64 { wr64(b.scratch, i * 8, 0) }
+    let _ = Call.i2(method(c, ID3D11DeviceContext_ClearRenderTargetView), c, b.sum.draw, b.scratch)
+    b.begin()
+    let none: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    for p in parts {
+        let (old, new) = (b.kept[p.older], b.kept[p.newer])
+        b.pass(.Blend, b.sum, [old.picture.read, new.picture.read, new.fine.read, new.passing.read, new.camera.read], none, [p.from, p.to, p.weight, if p.older == p.newer { 0.0 } else { 1.0 }])
+    }
+    // What is smoothed goes by the movements that most of the picture is made of.
+    let main = parts[0]
+    let open_for: f32 = 0.0
+    for p in parts { if p.older != p.newer { open_for = open_for + p.to - p.from; if main.older == main.newer || p.weight > main.weight { main = p } } }
+    let m = b.kept[main.newer]
+    b.pass(.Finish, b.done, [b.sum.read, m.fine.read, m.passing.read, m.picture.read, m.camera.read], none, [open_for, 0.0, 0.0, if main.older == main.newer { 0.0 } else { 1.0 }])
+    b.end()
+    b.out.draw(b.done.texture, b.targets[ix])?
+    b.alone = alone
+    true
+}
+
+/// The last finished picture, before the encoder's colours.
+pub fn Blur.picture(b: Blur) -> u64 { b.done.texture }
+
+priv fn Blur.drop_fit(mut b: Blur) needs { Os, std.Unsafe } {
+    release(b.fit_target)
+    b.fit_target = 0
+    if b.fit is .Some(s) { s.close() }
+    b.fit = .None
+}
+
+pub fn Blur.close(mut b: Blur) needs { Os, std.Unsafe } {
+    b.forget()
+    b.drop_fit()
+    for s in b.free { s.close() }
+    b.free.clear()
+    for t in b.targets { release(t) }
+    b.out.close()
+    for s in b.rough { s.close() }
+    for s in [b.raw, b.sum, b.done, b.turns[0], b.turns[1], b.turns[2], b.best[0], b.best[1]] { s.close() }
+    for p in b.shaders { release(p) }
+    for p in [b.vertex, b.sampler, b.adder, b.numbers] { release(p) }
+    Api.mem_free(b.scratch)
+}

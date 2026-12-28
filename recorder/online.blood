@@ -1,0 +1,52 @@
+/// Fetches updates: asks GitHub now and then whether there is a newer release, and puts its package into the
+/// folder of updates, from where `update.blood` installs it when nobody would notice.
+namespace recorder
+
+/// How long after the start, how often, and how soon again while a game runs or there was no answer. In milliseconds.
+priv const FIRST: u32 = 60_000
+priv const EVERY: u32 = 6 * 3_600_000
+priv const AGAIN: u32 = 15 * 60_000
+
+/// Looks for releases until it is time to quit.
+pub fn online_task(s: Shared) needs { win.Os, std.Unsafe, std.sys.Fs } {
+    if win.installed().len() == 0 || win.is_dev() { return }
+    // THREAD_PRIORITY_LOWEST
+    let _ = win.Api.thread_priority(win.Api.current_thread(), -2)
+    rest(s, FIRST)
+    while !quitting(s) {
+        // A game needs the connection more.
+        let free = s.control.with { mut c => c.game == 0 }
+        let done = free && try { bring(s)?; true } catch { win.Error { .. } | std.sys.IoError { .. } | std.json.Bad { .. } => false }
+        rest(s, if done { EVERY } else { AGAIN })
+    }
+}
+
+/// Puts the newest release into the folder of updates, unless what is there or what runs is as new.
+priv fn bring(s: Shared) needs { win.Os, std.Unsafe, std.sys.Fs } fails { win.Error, std.sys.IoError, std.json.Bad } {
+    let list = win.fetch_release(win.FEED, 1_000_000, { _ => !quitting(s) })?
+    let feed = std.text.from_utf8_lossy(list.view_of())
+    let .Some(r) = clip.newest(feed, win.installed())? else { return }
+    if r.bytes > MOST { return }
+    let dir = win.updates_folder()
+    let mine = read_text("${dir}\\${win.UPDATES_FEED}")
+    let there = try { clip.newest(mine, win.installed())? } catch { std.json.Bad { .. } => .None }
+    if there is .Some(t) { if !clip.newer(r.version, t.version) && win.is_package("${dir}\\${t.file}", t) { return } }
+    let package = win.fetch_release("/download/${r.tag}/${r.file}", r.bytes, { _ => !quitting(s) })?
+    if !win.is_whole(package.view_of(), r) { fail win.Error { what: "download the update whole", hr: 0 } }
+    std.sys.Fs.make_dir_all(dir)?
+    // The list goes last, so that it never names what is not there yet.
+    put_whole("${dir}\\${r.file}", package)?
+    put_whole("${dir}\\${win.UPDATES_FEED}", list)?
+    for e in std.sys.Fs.list(dir)? {
+        if e.name.ends_with("-full.nupkg") && e.name != r.file { let _ = try { std.sys.Fs.remove("${dir}\\${e.name}")?; true } catch { std.sys.IoError { .. } => false } }
+    }
+}
+
+/// No package is larger than this.
+priv const MOST: u64 = 200_000_000
+
+/// Writes a file in one piece.
+priv fn put_whole(path: str, all: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write("${path}.part", all)?
+    std.sys.Fs.rename("${path}.part", path)?
+}

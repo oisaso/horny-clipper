@@ -1,0 +1,1134 @@
+/// How the window looks.
+namespace library
+
+pub const EDGE: f32 = 24.0
+pub const GAP: f32 = 16.0
+/// The face of Windows' own icons, which `main` sets.
+pub const ICONS: u8 = 16
+
+pub fn text_style(size: f32, face: u8, color: ui.Color) -> ui.Style { ui.Style { font: ui.Font.sized(size, face), color: .Some(color) } }
+
+/// Draws the window, and says what it shows.
+pub fn draw(s: State, mut v: ui.View<Msg>) -> Seen {
+    let p = s.ink
+    let seen = Seen {}
+    let tip = Tip.Nothing
+    v.stack("window", ui.Box { h: .Fill }) { mut v =>
+        let film = s.full && s.page == .Clip && s.open.is_some()
+        if film { if s.open is .Some(o) { seen.room = .Some(cinema(s, o, mut v)) } } else { backdrop(p, s.wall, mut v) }
+        // It opens out of the dark, a little closer with every frame.
+        let open = v.spring("opened", if s.is_open() { 1.0 } else { 0.0 }, OPENING)
+        let shown = if open < 1.0 { v.style(ui.Style { opacity: std.num.clamp(open, 0.0, 1.0), scale: 0.965 + 0.035 * open }) } else { v.style(ui.Style {}) }
+        if !film { v.col("root", ui.Box { h: .Fill, style: shown }) { mut v =>
+            tip = header(s, mut v)
+            match s.page {
+                .Clips => seen = grid(s, mut v)
+                .Clip => if s.open is .Some(o) { let (about, room) = opened(s, o, mut v); seen.room = .Some(room); tip = tip.or(about) }
+                .Settings => { let (hex, well, about) = settings(s, mut v); seen.hex = hex; seen.well = well; tip = tip.or(about) }
+                .Builds => builds(s, mut v)
+            }
+        } }
+        if s.popped is .Some(at) { if s.page == .Clips { dropped(s, at.0, at.1, at.2, mut v) } }
+        if s.menu is .Some(m) { menu(s, m, mut v) }
+        if s.filtering { filter(s, mut v) }
+        if s.doomed.len() > 0 { confirm(s, mut v) }
+        if s.smear is .Some(m) { smears(s, m, mut v) }
+        if s.naming is .Some(n) { if !n.here { naming(p, n.field, n.given, n.plain, s.caret, mut v) } }
+        if s.asking { ask_after_games(p, mut v) } else if s.asking_news { ask_news(p, mut v) }
+        if s.notice.len() > 0 { notice(p, s.notice, mut v) }
+        if s.tip != .Nothing { tooltip(s, mut v) }
+    }
+    seen.tip = tip
+    seen
+}
+
+/// Where the search is, and the field for a new name, to give them the keys. The keys are those
+/// they are drawn under.
+pub fn search_field() -> ui.Id { ui.key("window").child("root").child("header").child("search").child("find") }
+pub fn name_field() -> ui.Id { ui.key("window").child("question").child("place").child("panel").child("name").child("field") }
+pub fn settings_page() -> ui.Id { ui.key("window").child("root").child("settings") }
+pub fn title_field() -> ui.Id { ui.key("window").child("root").child("header").child("name").child("title").child("field") }
+
+/// The ink of a field's caret: it blinks while the field has the keyboard.
+pub fn caret_ink(s: State) -> ui.Color { if s.caret { s.ink.text } else { ui.Color.clear() } }
+
+/// How wide the search is.
+priv fn search_w(window: f32) -> f32 { std.num.clamp(window * 0.22, 170.0, 300.0) }
+
+/// The search: as each key is typed, only the clips with all of its words are shown.
+priv fn search(s: State, mut v: ui.View<Msg>) {
+    let p = s.ink
+    let w = search_w(v.width())
+    v.stack("search", ui.Box { w: .Fixed(w), h: .Fixed(BUTTON_H) }) { mut v =>
+        // A field shows its label while it is empty, which is only a hint.
+        let style = v.style(ui.Style {
+            font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(if s.query.len() > 0 { p.text } else { p.subtle }), caret_ink: .Some(caret_ink(s))
+            pad: ui.Insets { left: 34.0, top: 7.0, right: 32.0, bottom: 7.0 }, ..groove(p, 9.0, s.typing)
+        })
+        v.field("find", "Search", s.query, ui.FieldSpec { h: .Fill, style }, { move text => .Find(text) })
+        v.on_key(.Escape, ui.Mods {}, .Find(""))
+        v.row("face", ui.Box { h: .Fill, align: .Center, pad: ui.Insets.xy(11.0, 0.0) }) { mut v =>
+            v.decorative()
+            v.system_symbol("icon", "magnifyingglass", 16.0, 13.0, ui.FACE_REGULAR, ui.IconTint.Color { color: if s.query.len() > 0 { p.text } else { p.subtle } })
+        }
+        if s.query.len() > 0 {
+            v.row("clear", ui.Box { h: .Fill, align: .Center, pad: ui.Insets { left: 0.0, top: 0.0, right: 4.0, bottom: 0.0 } }) { mut v =>
+                v.space()
+                v.stack("x", ui.Box { w: .Fixed(24.0), h: .Fixed(24.0) }) { mut v =>
+                    let hit = v.style(row_hit(p, 6.0))
+                    v.button_box("hit", "Clear the search", .Fill, .Fill, hit, .Find(""))
+                    v.col("face", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => v.decorative(); v.system_symbol("icon", "xmark", 14.0, 11.0, ui.FACE_REGULAR, ui.IconTint.Color { color: p.muted }) }
+                }
+            }
+        }
+    }
+}
+
+pub fn Tip.or(a: Tip, b: Tip) -> Tip { if a != .Nothing { a } else { b } }
+
+/// Draws a button, and says `tip` while the pointer is on it.
+priv fn tipped(mut v: ui.View<Msg>, key: str, tip: Tip, body: |mut ui.View<Msg>| -> ()) -> Tip {
+    let under = false
+    v.row(key, ui.Box { w: .Hug, h: .Hug }) { mut v => under = v.hover_within(v.scope_id()); body(mut v) }
+    if under { tip } else { .Nothing }
+}
+
+/// Draws a setting `h` tall, and says `tip` while the pointer is anywhere on it.
+pub fn told(mut v: ui.View<Msg>, key: str, h: f32, tip: Tip, body: |mut ui.View<Msg>| -> ()) -> Tip {
+    let under = false
+    v.stack(key, ui.Box { h: .Fixed(h) }) { mut v =>
+        under = v.hover_within(v.scope_id())
+        // Only what can be pressed is seen under the pointer.
+        v.rect("ground", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.clear()) }) })
+        v.on_click(.Rest)
+        v.decorative()
+        body(mut v)
+    }
+    if under { tip } else { .Nothing }
+}
+
+/// What adding motion blur to a clip costs.
+priv const SMEAR_COST: str = "takes about a third as long as the clip, at any strength, and works the graphics card hard until then. Best not during a game."
+
+priv fn words_about(tip: Tip) -> str {
+    match tip {
+        .Nothing => ""
+        .Link => "Uploads this to catbox.moe and copies the link. Anyone who has it can watch, and it cannot be taken back. Press again to stop it on the way."
+        .Smear => "Adds motion blur to this clip, or changes how strong it is. The clip as it was recorded stays. Performance: ${SMEAR_COST}"
+        .Stable => "Add a copy to the clips of stable Horny Clipper"
+        .Theme => "A ready set of colors. Pick one, then change any color below."
+        .Colour(slot) => match slot {
+            .Accent => "Buttons, switches, the logo and whatever is chosen."
+            .Halo => "The light around things. Seen with Soft or Strong glow."
+            .Background => "Behind everything, and the title bar."
+            .Surface => "Panels, menus and buttons."
+            .Text => "Names and labels. Adjusted if it would be hard to read."
+            .Muted => "Dates, sizes and other small print."
+        }
+        .Cards => "How large clips are shown in the library."
+        .Style => "Clean is flat and plain. The others add glass and light in the halo color."
+        .Picture => "Your own picture behind the window: a PNG, JPEG, WebP, BMP or GIF. Only a copy of it is used, and it never leaves this PC."
+        .PictureShown => "Less lets the background color through. All of it is still dimmed where words could not be read on it."
+        .Tunes => "Pick what makes the sound, then the sound. Pressing one plays it."
+        .OwnTune => "Any sound file, or a video's sound. The first ${clip.LONGEST_TUNE} seconds are used, about as loud as the others."
+        .Reset => "Goes back to the first look. Your clips and other settings stay."
+        .Hotkey => "Click the keys to change them, then pick what they do."
+        .AddKey => "Adds keys that save a clip, take a screenshot, record or set a marker."
+        .Quality => "Higher looks sharper and makes larger files. Custom lets you set each part."
+        .Height => "How many lines the video has. Never more than your display."
+        .Fps => "More frames look smoother and work the graphics card harder."
+        .Mbps => "How much data a second of video gets. Higher is sharper and larger."
+        .Blur => "Smooths fast movement in game clips. Performance: uses extra graphics power while you play, so a game that already maxes out your card can lose frames. Off costs nothing."
+        .Codec => "H.264 plays anywhere. The newer ones are smaller, but not everything opens them."
+        .Seconds => "The longest clip you can save after something happened. Longer uses more memory."
+        .Display => "Which screen is recorded outside a game. Follow me takes the one you are using."
+        .Size => "About how large clips get with these settings."
+        .OpenAfter => "Shows your new clips when you close a game you saved some from."
+        .Sound => "Puts the sound of your game or desktop in clips."
+        .Microphone => "Puts your voice in clips too. Pick which microphone, or None to leave it out."
+        .ClipSound => "Plays when a clip, a recording or a marker is saved. Drag to set how loud."
+        .ScreenshotSound => "Plays when a screenshot is saved. Drag to set how loud."
+        .Folder => "Where clips and screenshots are saved. Those you have stay where they are."
+        .Notify => "A small notice in the corner of the screen. Games never show it."
+        .Autostart => "Starts Horny Clipper when you sign in, so your hotkeys always work."
+        .About => "The version you have."
+        .Builds => "Newer versions to try early. They may have problems."
+    }
+}
+
+/// What a button or a setting does, under the pointer that rests on it.
+priv fn tooltip(s: State, mut v: ui.View<Msg>) {
+    let p = s.ink
+    let font = ui.Font.sized(12.5, ui.FACE_REGULAR)
+    let lines = broken(mut v, words_about(s.tip), font, 270.0)
+    let w: f32 = 0.0
+    for l in lines { w = std.num.max(w, v.measure_text(l, font)) }
+    w += 24.0
+    let h = lines.len().to_f32() * 17.0 + 13.0
+    let (x, y) = (s.tip_x, s.tip_y)
+    let left = std.num.clamp(x - w / 2.0, 8.0, std.num.max(v.width() - w - 8.0, 8.0))
+    // Below the pointer, or above it at the bottom of the window.
+    let top = if y + 24.0 + h < v.height() - 8.0 { y + 24.0 } else { std.num.max(y - h - 14.0, 0.0) }
+    v.stack("tip", ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, blocks_input: false }) }) { mut v =>
+        v.col("place", ui.Box { pad: ui.Insets { left, top, right: 0.0, bottom: 0.0 } }) { mut v =>
+            v.col("chip", ui.Box { w: .Fixed(w), h: .Fixed(h), justify: .Center, style: v.style(passing(4.0, ui.Style { pad: ui.Insets.xy(12.0, 0.0), ..sheet(p, 9.0) })) }) { mut v =>
+                v.decorative()
+                for i in 0..lines.len() { v.row_ix(i, ui.Box { h: .Fixed(17.0), align: .Center }) { mut v => v.text("text", lines[i], v.style(text_style(12.5, ui.FACE_REGULAR, p.text))) } }
+            }
+        }
+    }
+}
+
+/// `text` in lines no wider than `room`, broken between words.
+priv fn broken(mut v: ui.View<Msg>, text: str, font: ui.Font, room: f32) -> Vec<str> {
+    let out: Vec<str> = []
+    let line = ""
+    for word in text.split(" ") {
+        let more = if line.len() == 0 { word.clone() } else { "${line} ${word}" }
+        if line.len() > 0 && v.measure_text(more, font) > room { out.push(line); line = word.clone() } else { line = more }
+    }
+    if line.len() > 0 { out.push(line) }
+    out
+}
+
+priv fn name_box(p: Ink, f: ui.TextField, caret: bool, mut v: ui.View<Msg>) {
+    let style = v.style(ui.Style { font: ui.Font.sized(13.5, ui.FACE_REGULAR), color: .Some(if f.value.len() > 0 { p.text } else { p.subtle }), caret_ink: .Some(if caret { p.text } else { ui.Color.clear() }), pad: ui.Insets.xy(12.0, 9.0), ..groove(p, 9.0, true) })
+    v.stack("name", ui.Box { h: .Fixed(36.0) }) { mut v =>
+        v.text_field("field", "A name to find it by", f, ui.FieldSpec { h: .Fill, style }, { move change => .Name(change) })
+    }
+}
+
+/// Asks for a clip's new name. Without one, it gets back the name Horny Clipper gave it.
+priv fn naming(p: Ink, f: ui.TextField, given: str, plain: str, on: bool, mut v: ui.View<Msg>) {
+    let empty = f.value.trim().len() == 0
+    let kind = if empty && given.len() == 0 { Kind.Off } else { Kind.Blood }
+    let caret = on
+    let note = if !empty { "The file is renamed too." } else if given.len() > 0 { "Without a name, it is called ${plain} again." } else { "Type a name to find it by." }
+    question(p, mut v, "Rename", .KeepName) { mut v =>
+        name_box(p, f, caret, mut v)
+        v.text("where", note, v.style(text_style(12.5, ui.FACE_REGULAR, p.muted)))
+        v.row("answers", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            v.space()
+            button(p, mut v, "keep", "Cancel", .Glass, .KeepName)
+            button(p, mut v, "save", "Rename", kind, .NameNow)
+        }
+        v.key(.Enter, ui.Mods {}, .NameNow)
+    }
+}
+
+pub fn icon_button(p: Ink, mut v: ui.View<Msg>, key: str, label: str, symbol: str, move msg: Msg) {
+    face_button(p, mut v, key, label, msg) { mut v => v.system_symbol("icon", symbol, 16.0, 14.0, ui.FACE_MEDIUM, ui.IconTint.Color { color: p.text }) }
+}
+
+/// A button with one of Windows' icons.
+priv fn glyph_button(p: Ink, mut v: ui.View<Msg>, key: str, label: str, glyph: str, move msg: Msg) {
+    face_button(p, mut v, key, label, msg) { mut v => v.text("glyph", glyph, v.style(text_style(16.0, ICONS, p.text))) }
+}
+
+/// Asks before anything is deleted.
+priv fn confirm(s: State, mut v: ui.View<Msg>) {
+    let p = s.ink
+    let n = s.doomed.len()
+    let pictures = 0u64
+    for p in s.doomed { if std.text.ascii_lower_str(p).ends_with(".png") { pictures += 1 } }
+    let one = if pictures == n { "screenshot" } else { "clip" }
+    let title = if n == 1 { "Delete this ${one}?" } else if pictures > 0 && pictures < n { "Delete ${n} clips and screenshots?" } else { "Delete ${n} ${one}s?" }
+    question(p, mut v, title, .Keep) { mut v =>
+        v.text("where", if n == 1 { "It goes to the recycle bin." } else { "They go to the recycle bin." }, v.style(text_style(13.0, ui.FACE_REGULAR, p.muted)))
+        v.row("answers", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            v.space()
+            button(p, mut v, "keep", "Cancel", .Glass, .Keep)
+            button(p, mut v, "delete", "Delete", .Danger, .DeleteNow)
+        }
+        v.key(.Enter, ui.Mods {}, .DeleteNow)
+    }
+}
+
+/// The first time Horny Clipper opens after a game, whether it should each time.
+priv fn ask_after_games(p: Ink, mut v: ui.View<Msg>) {
+    question(p, mut v, "Open Horny Clipper when you close a game?", .Later) { mut v =>
+        v.text("why", "You saved clips while you played, so Horny Clipper opened to show them. Should it do this every time?", v.style(text_style(13.0, ui.FACE_REGULAR, p.muted)))
+        v.text("later", "You can change this anytime in Settings.", v.style(text_style(13.0, ui.FACE_REGULAR, p.muted)))
+        v.row("answers", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            v.space()
+            button(p, mut v, "no", "Don't open again", .Glass, .OpenAfterGames(false))
+            button(p, mut v, "yes", "Yes, every time", .Blood, .OpenAfterGames(true))
+        }
+        v.key(.Enter, ui.Mods {}, .OpenAfterGames(true))
+    }
+}
+
+/// The first time a notice is clicked, whether to keep showing them.
+priv fn ask_news(p: Ink, mut v: ui.View<Msg>) {
+    question(p, mut v, "Keep showing notifications?", .Later) { mut v =>
+        v.text("why", "Each time you save a clip, recording or screenshot outside a game, Horny Clipper shows you a notification so that you can open it right away.", v.style(text_style(13.0, ui.FACE_REGULAR, p.muted)))
+        v.row("answers", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            v.space()
+            button(p, mut v, "no", "Don't show them again", .Glass, .Notifications(false))
+            button(p, mut v, "yes", "Keep showing them", .Blood, .Notifications(true))
+        }
+        v.key(.Enter, ui.Mods {}, .Notifications(true))
+    }
+}
+
+/// How much motion blur a clip has, to choose another, or how far one is that is being made.
+priv fn smears(s: State, m: Smear, mut v: ui.View<Msg>) {
+    let p = s.ink
+    let quiet = v.style(text_style(13.0, ui.FACE_REGULAR, p.muted))
+    question(p, mut v, if s.smearing { "Adding motion blur, ${s.smeared}%" } else { "Motion blur" }, .SmearDone) { mut v =>
+        if s.smearing {
+            v.text("why", "It goes on while you do something else here. Closing the window stops it.", quiet)
+            v.row("answers", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                v.space()
+                button(p, mut v, "stop", "Stop", .Glass, .NoMoreBlur)
+                button(p, mut v, "done", "Go on", .Blood, .SmearDone)
+            }
+        } else {
+            v.text("why", if m.old { "This one was made by an older Horny Clipper, which blurred too much. Make it again to get a smooth one." }
+                else if m.level > 0 { "Each strength is a clip of its own, made from the first one. The first one stays as it is." }
+                else if m.had > 0 { "Saves a new clip and keeps this one. The blur it was recorded with stays in it, so what is added goes on top. Stutter is evened out." }
+                else { "Saves a new clip and keeps this one. Stutter is evened out." }, quiet)
+            chips(p, mut v, [if m.had > 0 { "As recorded" } else { "Off" }, "Light", "Medium", "Strong"], m.level.to_u64(), { n => .Blurred(n.to_u32()) })
+            v.text("cost", "Performance: ${SMEAR_COST}", v.style(text_style(12.5, ui.FACE_REGULAR, p.subtle)))
+            v.row("answers", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                if s.settings.blur > 0 && m.had > 0 { button(p, mut v, "record", "Record without blur", .Glass, .RecordSharp) }
+                v.space()
+                if m.old { button(p, mut v, "again", "Make it again", .Blood, .Blurred(m.level)) }
+                button(p, mut v, "done", "Close", .Glass, .SmearDone)
+            }
+        }
+    }
+}
+
+/// Two links of a chain, in Windows' icons.
+priv const LINK: str = "\u{e71b}"
+/// Lines of something fast.
+priv const SMEAR: str = "\u{ec4a}"
+priv const MENU_W: f32 = 210.0
+priv const MENU_ROW: f32 = 32.0
+
+/// What a right click on a clip offers, beside the pointer.
+priv fn menu(s: State, m: Menu, mut v: ui.View<Msg>) {
+    let p = s.ink
+    if m.index >= s.items.len() { return }
+    let targets = s.targets()
+    let n = targets.len()
+    let path = s.items[m.index].path
+    let chosen = s.selected.any({ q => q == path })
+    let stars = !targets.any({ q => !s.starred.contains(q) })
+    let dev = s.mine.is_some()
+    let video = s.items[m.index].video
+    let rows: f32 = (if n > 1 { 3.0 } else if video { 8.0 } else { 7.0 }) + (if dev { 1.0 } else { 0.0 })
+    popover(p, mut v, "menu", m.x, m.y, MENU_W, rows * MENU_ROW + 12.0, .CloseMenu) { mut v =>
+        if n == 1 { menu_row(p, mut v, "open", "Open", "play.fill", false, .Open(m.index)) }
+        menu_row(p, mut v, "select", if chosen { "Deselect" } else { "Select" }, "checkmark", false, .Toggle(m.index))
+        menu_row(p, mut v, "star", if stars { "Remove from favorites" } else { "Add to favorites" }, if stars { "star.fill" } else { "star" }, false, .StarThese)
+        if n == 1 { menu_row(p, mut v, "rename", "Rename", "pencil", false, .Rename) }
+        if n == 1 && video { menu_row(p, mut v, "blur", "Motion blur", SMEAR, false, .Smear) }
+        if n == 1 { menu_row(p, mut v, "link", s.link_words(path), LINK, false, .Link) }
+        if n == 1 { menu_row(p, mut v, "show", "Show in folder", "folder", false, .Reveal) }
+        menu_row(p, mut v, "delete", if n > 1 { "Delete ${n} files" } else { "Delete" }, "trash", true, .Delete)
+        // Last, so that the others are where they are in stable Horny Clipper.
+        if dev { menu_row(p, mut v, "stable", "Copy to stable", "tray", false, .ToStable) }
+    }
+}
+
+priv fn menu_row(p: Ink, mut v: ui.View<Msg>, key: str, label: str, symbol: str, danger: bool, move msg: Msg) {
+    let ink = if danger { p.danger } else { p.text }
+    v.stack(key, ui.Box { h: .Fixed(MENU_ROW) }) { mut v =>
+        v.button_box("hit", label, .Fill, .Fill, v.style(row_hit(p, 7.0)), msg)
+        v.row("face", ui.Box { h: .Fill, align: .Center, gap: 10.0, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+            v.decorative()
+            if symbol == LINK || symbol == SMEAR { v.text("icon", symbol, v.style(text_style(14.0, ICONS, ink))) } else { v.system_symbol("icon", symbol, 16.0, 14.0, ui.FACE_REGULAR, ui.IconTint.Color { color: ink }) }
+            v.text("label", label, v.style(text_style(13.0, ui.FACE_REGULAR, ink)))
+        }
+    }
+}
+
+/// Where the button for the marks is: after the ones for playing and the volume.
+priv const FILTER_LEFT: f32 = EDGE + 32.0 * 2.0 + 100.0 + 8.0 * 3.0
+
+/// Which marks to show, above its button.
+priv fn filter(s: State, mut v: ui.View<Msg>) {
+    let p = s.ink
+    v.stack("filter", ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, blocks_input: true }) }) { mut v =>
+        v.rect("away", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.clear()) }) })
+        v.on_click(.Filter)
+        v.decorative()
+        v.key(.Escape, ui.Mods {}, .Filter)
+        v.col("place", ui.Box { h: .Fill, justify: .End, pad: ui.Insets { left: FILTER_LEFT, top: 0.0, right: 0.0, bottom: 62.0 } }) { mut v =>
+            let panel = v.style(passing(6.0, ui.Style { pad: ui.Insets.all(5.0), ..sheet(p, 12.0) }))
+            v.col("panel", ui.Box { w: .Fixed(MENU_W), h: .Hug, style: panel }) { mut v =>
+                edge(p, mut v, MENU_W)
+                for (what, label) in [(clip.What.Own, "My markers"), (clip.What.Kill, "Kills"), (clip.What.Assist, "Assists"), (clip.What.Death, "Deaths")] {
+                    filter_row(p, mut v, what, label, s.settings.shows(what))
+                }
+            }
+        }
+    }
+}
+
+priv fn filter_row(p: Ink, mut v: ui.View<Msg>, what: clip.What, label: str, on: bool) {
+    let ink = if on { p.text } else { p.subtle }
+    v.stack(label, ui.Box { h: .Fixed(MENU_ROW) }) { mut v =>
+        let hit = v.style(row_hit(p, 7.0))
+        v.button_box("hit", if on { "Hide ${label}" } else { "Show ${label}" }, .Fill, .Fill, hit, .Show(what))
+        v.describe(if on { ui.CHECKED } else { 0u8 }, "")
+        v.row("face", ui.Box { h: .Fill, align: .Center, gap: 10.0, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+            v.decorative()
+            v.stack("tick", ui.Box { w: .Fixed(16.0), h: .Fixed(16.0) }) { mut v =>
+                if on { v.system_symbol("icon", "checkmark", 16.0, 13.0, ui.FACE_REGULAR, ui.IconTint.Color { color: ink }) }
+            }
+            v.text("label", label, v.style(text_style(13.0, ui.FACE_REGULAR, ink)))
+            v.space()
+            mark_icon(mut v, what, if on { mark_ink(p, what) } else { p.subtle })
+        }
+    }
+}
+
+priv fn notice(p: Ink, text: str, mut v: ui.View<Msg>) {
+    let area = v.style(ui.Style { overlay: true, blocks_input: false, pad: ui.Insets.all(20.0) })
+    let pill = v.style(ui.Style {
+        pad: ui.Insets.xy(18.0, 11.0), corners: .Capsule, ..passing(14.0, sheet(p, 0.0))
+    })
+    v.col("notice", ui.Box { h: .Fill, align: .Center, justify: .End, style: area }) { mut v =>
+        v.row("pill", ui.Box { w: .Hug, style: pill }) { mut v => v.text("text", text, v.style(text_style(13.0, ui.FACE_MEDIUM, p.text))) }
+    }
+}
+
+/// What the recorder is doing, in a few words, and the colour of its light.
+priv fn status_of(s: State) -> (str, ui.Color) {
+    let p = s.ink
+    let r = s.recorder
+    if !r.running { return ("Horny Clipper is off", p.subtle) }
+    if r.failed { return (r.text.clone(), p.danger) }
+    if r.text.len() == 0 { return ("Starting", p.subtle) }
+    if r.taping is .Some(n) { return ("Recording ${clock(n.to_f64())}", p.accent_line) }
+    ("Ready to clip ${r.text}", p.ready)
+}
+
+priv fn status_font() -> ui.Font { ui.Font.sized(13.0, ui.FACE_MEDIUM) }
+
+/// It in a capsule with a small light, in at most `room`. The light beats while a recording is made: then
+/// the time beside it is drawn each second anyway.
+pub fn status_pill(p: Ink, mut v: ui.View<Msg>, says: str, ink: ui.Color, dim: bool, room: f32) {
+    let text = cut(mut v, says, status_font(), room - PILL_PAD)
+    v.row("status", ui.Box { w: .Fixed(v.measure_text(text, status_font()) + PILL_PAD), h: .Fixed(28.0), align: .Center, gap: 8.0, style: v.style(ui.Style { corners: .Capsule, bg: .Some(ui.Color.mix_srgb(p.pane, ink, 0.12)), border_w: 1.0, border: .Some(ui.Color.mix_srgb(p.pane, ink, 0.42)), pad: ui.Insets.xy(11.0, 0.0) }) }) { mut v =>
+        lamp(mut v, "light", 8.0, ink, if dim { 0.35 } else { 1.0 })
+        v.text("text", text, v.style(ui.Style { font: status_font(), color: .Some(p.text) }))
+    }
+}
+
+/// What is around the words: the margins, the light and a gap.
+priv const PILL_PAD: f32 = 40.0
+priv const HEAD_GAP: f32 = 10.0
+
+priv fn header(s: State, mut v: ui.View<Msg>) -> Tip {
+    let p = s.ink
+    let bar = v.style(ui.Style { pad: ui.Insets.xy(EDGE, 12.0) })
+    let tip = Tip.Nothing
+    v.row("header", ui.Box { h: .Fixed(HEAD), align: .Center, gap: HEAD_GAP, style: bar }) { mut v =>
+        if s.selected.len() > 0 { tip = selection(s, mut v); return }
+        let r = s.recorder
+        let good = r.running && !r.failed
+        let title = ui.Font.sized(17.0, ui.FACE_SEMIBOLD)
+        if s.page != .Clips {
+            icon_button(p, mut v, "back", "Back to all clips", "arrow.left", .Go(.Clips))
+            if s.open is .Some(o) {
+                // The name takes the room there is, and what is known of the clip stays at its end.
+                v.row("name", ui.Box { h: .Fixed(BUTTON_H), align: .Center, gap: 14.0, justify: .SpaceBetween }) { mut v =>
+                    clip_title(s, o, mut v)
+                    let small = ui.Font.sized(13.0, ui.FACE_REGULAR)
+                    v.text("when", cut(mut v, facts(o.item, s), small, v.width() * 0.45), v.style(ui.Style { font: small, color: .Some(p.muted) }))
+                }
+            } else {
+                v.text("title", if s.page == .Builds { "Builds" } else { "Settings" }, v.style(ui.Style { font: title, color: .Some(p.text) }))
+                v.describe_heading()
+                v.space()
+            }
+        }
+        // Next to a clip there is little room, and the good news can wait.
+        if s.open.is_some() && good { if r.taping.is_some() { record_button(s, mut v) }; update_button(s, mut v); return }
+        let (says, light) = status_of(s)
+        let dim = if r.taping is .Some(n) { good && n % 2 == 1 } else { false }
+        if s.page != .Clips {
+            let most = if s.open.is_some() { 170.0 } else { v.width() * 0.4 }
+            status_pill(p, mut v, says, light, dim, most)
+            if !r.running { button(p, mut v, "start", if s.open.is_some() { "Start" } else { "Start Horny Clipper" }, .Blood, .Start) }
+            update_button(s, mut v)
+            if r.taping.is_some() { record_button(s, mut v) }
+            return
+        }
+        // What is at the right has its place first, then the light, then the name if there is still room.
+        let records = good || r.taping.is_some()
+        let start = if v.width() < 900.0 { "Start" } else { "Start Horny Clipper" }
+        let right = button_w(mut v, "Settings") + HEAD_GAP
+        if s.all.len() > 0 { right += search_w(v.width()) + HEAD_GAP }
+        if records { right += record_w(mut v, record_label(s)) + HEAD_GAP }
+        if !r.running { right += button_w(mut v, start) + HEAD_GAP }
+        for (label, _) in update_labels(s) { right += button_w(mut v, label) + HEAD_GAP }
+        let room = v.width() - EDGE * 2.0 - right - LOGO - HEAD_GAP * 2.0
+        let word = v.measure_text("Horny Clipper", title) + HEAD_GAP
+        let named = room >= word + std.num.min(v.measure_text(says, status_font()) + PILL_PAD, 260.0)
+        v.stack("mark", ui.Box { w: .Fixed(LOGO), h: .Fixed(LOGO), style: v.style(ui.Style { radius: 9.0, clip_children: true, border_w: 1.0, border: .Some(p.line) }) }) { mut v => logo(mut v, LOGO) }
+        if named { v.text("title", "Horny Clipper", v.style(ui.Style { font: title, color: .Some(p.text) })); v.describe_heading() }
+        status_pill(p, mut v, says, light, dim, std.num.max(if named { room - word } else { room }, PILL_PAD + 20.0))
+        if !r.running { button(p, mut v, "start", start, .Blood, .Start) }
+        v.space()
+        if s.all.len() > 0 { search(s, mut v) }
+        update_button(s, mut v)
+        if records { record_button(s, mut v) }
+        button(p, mut v, "settings", "Settings", .Glass, .Go(.Settings))
+    }
+    tip
+}
+
+/// The logo at the left.
+priv const LOGO: f32 = 32.0
+
+/// How far a clip's name is from the edge of its box.
+priv const TITLE_PAD: f32 = 9.0
+
+/// The open clip's name. It is outlined under the pointer, and pressing it lets it be typed over.
+priv fn clip_title(s: State, o: Opened, mut v: ui.View<Msg>) {
+    let p = s.ink
+    let font = ui.Font.sized(16.0, ui.FACE_SEMIBOLD)
+    let here = if s.naming is .Some(n) { n.here } else { false }
+    if here && s.naming is .Some(n) {
+        let style = v.style(ui.Style { font, color: .Some(if n.field.value.len() > 0 { p.text } else { p.subtle }), caret_ink: .Some(caret_ink(s)), pad: ui.Insets.xy(TITLE_PAD, 6.0), ..groove(p, 8.0, true) })
+        v.stack("title", ui.Box { h: .Fixed(BUTTON_H) }) { mut v =>
+            v.text_field("field", o.item.source, n.field, ui.FieldSpec { h: .Fill, style }, { move change => .Name(change) })
+            v.on_key(.Enter, ui.Mods {}, .NameNow)
+            v.on_key(.Escape, ui.Mods {}, .KeepName)
+        }
+        return
+    }
+    let title = title_of(o.item)
+    v.stack("title", ui.Box { h: .Fixed(BUTTON_H), max_w: v.measure_text(title, font) + TITLE_PAD * 2.0 + 24.0 }) { mut v =>
+        let under = v.hover_within(v.scope_id())
+        let hit = v.style(ui.Style {
+            font: ui.Font.sized(0.0, 0u8), radius: 8.0, bg: .Some(ui.Color.clear()), pressed_border: .Some(p.accent_line), border_w: 1.0, border: .Some(ui.Color.clear())
+            hover_bg: .Some(p.pane), hover_border: .Some(p.rim)
+        })
+        v.button_box("hit", "Rename ${title}", .Fill, .Fill, hit, .Rename)
+        v.row("face", ui.Box { h: .Fill, align: .Center, gap: 8.0, pad: ui.Insets.xy(TITLE_PAD, 0.0) }) { mut v =>
+            v.decorative()
+            v.row("text", ui.Box { style: v.style(ui.Style { clip_children: true }) }) { mut v => v.text("text", title, v.style(ui.Style { font, color: .Some(p.text) })) }
+            if under { v.system_symbol("pencil", "pencil", 16.0, 13.0, ui.FACE_REGULAR, ui.IconTint.Color { color: p.muted }) }
+        }
+    }
+}
+
+/// Starts a recording, or stops the one that is made. It says for how long where nothing else does.
+priv fn record_button(s: State, mut v: ui.View<Msg>) { record_key(s.ink, mut v, record_label(s), s.recorder.taping.is_some(), .Record) }
+
+priv fn record_label(s: State) -> str {
+    let .Some(n) = s.recorder.taping else { return "Record" }
+    if s.open.is_some() { "Stop recording, ${clock(n.to_f64())}" } else if s.page == .Clips { "Stop" } else { "Stop recording" }
+}
+
+/// The buttons for other builds, which are seldom there: what they say, and what they are for.
+priv fn update_labels(s: State) -> Vec<(str, bool)> {
+    let out: Vec<(str, bool)> = []
+    if s.page == .Clips && s.tries_builds() { out.push((if s.made_again() { "New build" } else if s.mine is .Some(m) { "Build: ${build_name(m.pr)}" } else { "Builds" }, false)) }
+    // The page of builds shows how far one is.
+    if s.mine.is_some() || s.page == .Builds { return out }
+    if s.release is .Some(new) { out.push((if s.updating { "Updating, ${s.fetched * 100 / std.num.max(new.bytes, 1)}%" } else { "Update to ${new.version}" }, true)) }
+    out
+}
+
+priv fn update_button(s: State, mut v: ui.View<Msg>) {
+    for (label, new) in update_labels(s) {
+        if new { button(s.ink, mut v, "update", label, .Blood, .Update) } else { button(s.ink, mut v, "builds", label, if s.made_again() { .Blood } else { .Glass }, .Go(.Builds)) }
+    }
+}
+
+/// `Today, 10:42 PM \u{b7} 57 MB \u{b7} Mirage \u{b7} 3 kills and 1 death`, after the game for a clip with a name of its own
+priv fn facts(item: Item, s: State) -> str {
+    let out = "${when(item.saved, s)} \u{b7} ${size_name(item.bytes)}"
+    if given_name(item.path, item.source).len() > 0 { out = "${item.source} \u{b7} ${out}" }
+    let level = blur_in(item.path).1
+    if level > 0 { out = "${out} \u{b7} ${BLURS[level.to_u64()]} blur" }
+    if item.place.len() > 0 { out = "${out} \u{b7} ${item.place}" }
+    let kills = clip.kills(item.marks)
+    let deaths = clip.deaths(item.marks)
+    if kills > 0 { out = "${out} \u{b7} ${counted(kills, "kill")}" }
+    if deaths > 0 { out = "${out}${if kills > 0 { " and" } else { " \u{b7}" }} ${counted(deaths, "death")}" }
+    out
+}
+
+/// The header while clips are selected.
+priv fn selection(s: State, mut v: ui.View<Msg>) -> Tip {
+    let p = s.ink
+    icon_button(p, mut v, "none", "Stop selecting", "xmark", .SelectNone)
+    v.text("count", "${s.selected.len()} selected", v.style(text_style(15.0, ui.FACE_SEMIBOLD, p.text)))
+    v.space()
+    search(s, mut v)
+    // First, so that the others are where they are in stable Horny Clipper.
+    let tip = if s.mine.is_some() { tipped(mut v, "stable", .Stable) { mut v => button(p, mut v, "stable", "Copy to stable", .Glass, .ToStable) } } else { Tip.Nothing }
+    if s.selected.len() < s.items.len() { button(p, mut v, "all", "Select all", .Glass, .SelectAll) }
+    let stars = !s.selected.any({ q => !s.starred.contains(q) })
+    icon_button(p, mut v, "star", if stars { "Remove from favorites" } else { "Add to favorites" }, if stars { "star.fill" } else { "star" }, .StarThese)
+    button(p, mut v, "delete", "Delete", .Danger, .Delete)
+    tip
+}
+
+/// How to save the first clip.
+pub fn how_to(c: clip.Settings) -> str {
+    for h in c.hotkeys { if h.seconds > 0 && h.key != 0 && h.saves() { return "Press ${h.name()} to save the last ${spelled(h.seconds)}." } }
+    "Add a hotkey in Settings, or right-click Horny Clipper by the clock."
+}
+
+/// `w` by `h` scaled to fit inside `room_w` by `room_h`.
+pub fn contain(w: u32, h: u32, room_w: f32, room_h: f32) -> (f32, f32) {
+    let k = std.num.min(room_w / std.num.max(w, 1).to_f32(), room_h / std.num.max(h, 1).to_f32())
+    (w.to_f32() * k, h.to_f32() * k)
+}
+
+// ---- One clip ---------------------------------------------------------------------------------
+
+priv fn opened(s: State, o: Opened, mut v: ui.View<Msg>) -> (Tip, (f32, f32)) {
+    let p = s.ink
+    let tip = Tip.Nothing
+    let room_w = v.width() - EDGE * 2.0
+    let marked = o.item.marks.len() > 0
+    let trimmed = o.item.video && (o.from > 0.0 || o.to < o.item.seconds)
+    let dev = s.mine.is_some()
+    // Without the words of the buttons there is room for all of them in the smallest window.
+    let narrow = room_w < (if dev { 1180.0 } else { 1040.0 }) + (if trimmed { 210.0 } else { 0.0 })
+    let room_h = std.num.max(v.height() - 60.0 - if !o.item.video { 78.0 } else if marked { 162.0 } else { 132.0 }, 120.0)
+    let pad = v.style(rising(10.0, ui.Style { pad: ui.Insets { left: EDGE, top: 0.0, right: EDGE, bottom: 0.0 } }))
+    let stage = v.style(ui.Style { bg: .Some(p.stage), clip_children: true, radius: 16.0, border_w: 1.0, border: .Some(p.rim) })
+    v.col("clip", ui.Box { h: .Fill, gap: 14.0, style: pad }) { mut v =>
+        v.col("stage", ui.Box { h: .Fixed(room_h), align: .Center, justify: .Center, style: stage }) { mut v =>
+            if !o.broken { v.on_click(.Press) }
+            if o.broken {
+                v.text("broken", "Windows cannot play this clip here.", v.style(text_style(15.0, ui.FACE_SEMIBOLD, p.on_film)))
+                v.text("why", "HEVC clips need the HEVC Video Extensions from the Microsoft Store, and AV1 clips the AV1 Video Extension.", v.style(text_style(12.5, ui.FACE_REGULAR, p.on_film.with_alpha(0.8))))
+            } else if !o.image.is_none() {
+                picture(s, o, (room_w, room_h), mut v)
+            }
+        }
+        if o.item.video {
+            v.col("times", ui.Box { gap: 6.0 }) { mut v =>
+                if marked { events(p, o, s.settings, room_w, mut v) }
+                timeline(p, o, room_w, mut v)
+            }
+        }
+        v.row("actions", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            if o.item.video {
+                if o.playing { icon_button(p, mut v, "play", "Pause", "pause.fill", .Play) } else { icon_button(p, mut v, "play", "Play", "play.fill", .Play) }
+                let volume = s.settings.player_volume
+                glyph_button(p, mut v, "mute", if volume > 0 { "Mute" } else { "Unmute" }, if volume == 0 { "\u{e74f}" } else if volume < 50 { "\u{e993}" } else { "\u{e767}" }, .Mute)
+                volume_bar(p, mut v, "volume", "Volume", volume, 100.0, true, { n => .Volume(n) })
+                if marked {
+                    if narrow { glyph_button(p, mut v, "marks", "Choose which markers to show", "\u{e71c}", .Filter) }
+                    else { button(p, mut v, "marks", "Markers", .Glass, .Filter) }
+                }
+                glyph_button(p, mut v, "full", "Full screen", "\u{e740}", .Full)
+                if !(narrow && dev && trimmed) { v.text("time", "${clock(o.at)} of ${clock(o.item.seconds)}", v.style(text_style(13.0, ui.FACE_REGULAR, p.muted))) }
+            }
+            v.space()
+            // First, so that the others are where they are in stable Horny Clipper.
+            if s.mine.is_some() {
+                tip = tipped(mut v, "stable", .Stable) { mut v =>
+                    if narrow { icon_button(p, mut v, "stable", "Copy to stable", "tray", .ToStable) } else { button(p, mut v, "stable", "Copy to stable", .Glass, .ToStable) }
+                }
+            }
+            if trimmed {
+                let length = if o.to - o.from < 60.0 { "${tenths(o.to - o.from)} s" } else { clock(o.to - o.from) }
+                button(p, mut v, "whole", if narrow { "Undo" } else { "Undo trim" }, .Glass, .Whole)
+                button(p, mut v, "trim", if o.trimming { "Saving" } else if narrow { "Save ${length}" } else { "Save ${length} as a new clip" }, .Blood, .Trim)
+                divider(p, mut v, "after")
+            }
+            let starred = s.starred.contains(o.item.path)
+            face_button(p, mut v, "star", if starred { "Remove from favorites" } else { "Add to favorites" }, .StarThese) { mut v =>
+                v.system_symbol("icon", if starred { "star.fill" } else { "star" }, 16.0, 14.0, ui.FACE_MEDIUM, ui.IconTint.Color { color: if starred { p.mark } else { p.text } })
+            }
+            // The words of a trim need the room.
+            if o.item.video {
+                let label = if s.smearing { "Blur ${s.smeared}%" } else { "Motion blur" }
+                tip = tip.or(tipped(mut v, "blur", .Smear) { mut v =>
+                    if narrow { glyph_button(p, mut v, "blur", label, SMEAR, .Smear) } else { button(p, mut v, "blur", label, .Glass, .Smear) }
+                })
+            }
+            tip = tip.or(tipped(mut v, "link", .Link) { mut v =>
+                let label = s.link_words(o.item.path)
+                if narrow { glyph_button(p, mut v, "link", label, LINK, .Link) } else { button(p, mut v, "link", label, .Glass, .Link) }
+            })
+            if narrow {
+                icon_button(p, mut v, "show", "Show in folder", "folder", .Reveal)
+                face_button(p, mut v, "delete", "Delete", .Delete) { mut v => v.system_symbol("icon", "trash", 16.0, 14.0, ui.FACE_MEDIUM, ui.IconTint.Color { color: p.danger }) }
+            } else {
+                button(p, mut v, "show", "Show in folder", .Glass, .Reveal)
+                button(p, mut v, "delete", "Delete", .Danger, .Delete)
+            }
+        }
+    }
+    // A name is typed above.
+    if s.naming.is_some() { return (tip, (room_w, room_h)) }
+    let none = ui.Mods {}
+    v.key(.Escape, none, .Go(.Clips))
+    v.key(.Delete, none, .Delete)
+    v.key(ui.KeyIn.F { n: 2 }, none, .Rename)
+    player_keys(o, mut v)
+    (tip, (room_w, room_h))
+}
+
+/// The keys that do the same in the window and when the clip fills the screen.
+priv fn player_keys(o: Opened, mut v: ui.View<Msg>) {
+    let none = ui.Mods {}
+    v.key(ui.KeyIn.Char { ch: 'f' }, none, .Full)
+    if o.item.video {
+        v.key(.Space, none, .Play)
+        v.key(.Left, none, .Nudge(-1.0))
+        v.key(.Right, none, .Nudge(1.0))
+        v.key(ui.KeyIn.Char { ch: 'm' }, none, .Mute)
+        v.key(ui.KeyIn.Char { ch: 'i' }, none, .MarkFrom)
+        v.key(ui.KeyIn.Char { ch: 'o' }, none, .MarkTo)
+    }
+}
+
+/// The open clip's picture, in as many pixels as it was made for.
+priv fn picture(s: State, o: Opened, room: (f32, f32), mut v: ui.View<Msg>) {
+    let (w, h) = film(o.w, o.h, room, s.scale)
+    v.image("picture", ui.Size { w: w.to_f32() / s.scale, h: h.to_f32() / s.scale }, o.image)
+}
+
+/// How far up the controls over a clip that fills the screen reach.
+pub const BARS_H: f32 = 150.0
+/// How far the sheet they are on goes beyond them.
+priv const BARS_PAD: f32 = 14.0
+
+/// The open clip over the whole screen, with the controls while they are wanted. Gives the room for the picture.
+priv fn cinema(s: State, o: Opened, mut v: ui.View<Msg>) -> (f32, f32) {
+    let p = s.ink
+    let room = (v.width(), v.height())
+    let black = v.style(ui.Style { bg: .Some(ui.Color.srgb(0, 0, 0, 1.0)) })
+    v.col("film", ui.Box { h: .Fill, align: .Center, justify: .Center, style: black }) { mut v =>
+        if !o.broken { v.on_click(.Press) }
+        if o.broken { v.text("broken", "Windows cannot play this clip here.", v.style(text_style(15.0, ui.FACE_SEMIBOLD, p.on_film))) }
+        else if !o.image.is_none() { picture(s, o, room, mut v) }
+    }
+    if s.bars {
+        let out = EDGE - BARS_PAD
+        v.col("over", ui.Box { h: .Fill, justify: .End, pad: ui.Insets { left: out, top: 0.0, right: out, bottom: out } }) { mut v =>
+            v.col("bars", ui.Box { h: .Hug, gap: 10.0, style: v.style(passing(12.0, ui.Style { pad: ui.Insets.xy(BARS_PAD, 12.0), ..sheet(p, 14.0) })) }) { mut v =>
+                if o.item.video {
+                    let w = room.0 - EDGE * 2.0
+                    if o.item.marks.len() > 0 { events(p, o, s.settings, w, mut v) }
+                    timeline(p, o, w, mut v)
+                }
+                v.row("actions", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    if o.item.video {
+                        if o.playing { icon_button(p, mut v, "play", "Pause", "pause.fill", .Play) } else { icon_button(p, mut v, "play", "Play", "play.fill", .Play) }
+                        let volume = s.settings.player_volume
+                        glyph_button(p, mut v, "mute", if volume > 0 { "Mute" } else { "Unmute" }, if volume == 0 { "\u{e74f}" } else if volume < 50 { "\u{e993}" } else { "\u{e767}" }, .Mute)
+                        volume_bar(p, mut v, "volume", "Volume", volume, 100.0, true, { n => .Volume(n) })
+                        v.text("time", "${clock(o.at)} of ${clock(o.item.seconds)}", v.style(text_style(13.0, ui.FACE_REGULAR, p.muted)))
+                    }
+                    v.space()
+                    glyph_button(p, mut v, "full", "Leave full screen", "\u{e73f}", .Full)
+                }
+            }
+        }
+    }
+    v.key(.Escape, ui.Mods {}, .Full)
+    player_keys(o, mut v)
+    room
+}
+
+/// A thin line between buttons that are for different things.
+priv fn divider(p: Ink, mut v: ui.View<Msg>, key: str) { v.rect(key, ui.Box { w: .Fixed(1.0), h: .Fixed(18.0), style: v.style(ui.Style { bg: .Some(p.line) }) }) }
+
+priv const EVENT: f32 = 22.0
+
+priv fn mark_ink(p: Ink, what: clip.What) -> ui.Color {
+    match what { .Kill | .Headshot => p.accent_line, .Assist => p.muted, .Death => p.text, .Own => p.mark }
+}
+
+priv fn mark_icon(mut v: ui.View<Msg>, what: clip.What, ink: ui.Color) {
+    if what == .Death { v.system_symbol("icon", "\u{1f480}", 20.0, 15.0, ui.FACE_REGULAR, ui.IconTint.Color { color: ink }) }
+    else { v.canvas_static("icon", ui.Size { w: 18.0, h: 18.0 }) { mut c => event_icon(what, ink, mut c) } }
+}
+
+/// What happened, above the moment it did. Pressing one plays from just before it. The user's own marks
+/// come last, on top of the game's.
+priv fn events(p: Ink, o: Opened, settings: clip.Settings, w: f32, mut v: ui.View<Msg>) {
+    let bar = Bar { w, length: o.item.seconds }
+    v.stack("events", ui.Box { h: .Fixed(EVENT) }) { mut v =>
+        let order: Vec<u64> = []
+        for own in [false, true] { for i in 0..o.item.marks.len() { let what = o.item.marks[i].what; if (what == .Own) == own && settings.shows(what) { order.push(i) } } }
+        for i in order {
+            let m = o.item.marks[i]
+            let at = m.at.to_f64() / 10_000_000.0
+            let x = std.num.clamp(bar.x(at) + NEEDLE_W / 2.0 - EVENT / 2.0, 0.0, w - EVENT)
+            let label = match m.what { .Kill => "Kill", .Headshot => "Headshot", .Assist => "Assist", .Death => "Death", .Own => "Marker" }
+            v.row_ix(i, ui.Box { h: .Fill }) { mut v =>
+                v.spacer("before", .Fixed(x), .Fill)
+                v.stack("mark", ui.Box { w: .Fixed(EVENT), h: .Fill }) { mut v =>
+                    let hit = v.style(row_hit(p, 6.0))
+                    v.button_box("hit", "${label} at ${clock(at)}", .Fill, .Fill, hit, .Jump((at - 2.0).to_f32()))
+                    v.col("face", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                        v.decorative()
+                        mark_icon(mut v, m.what, mark_ink(p, m.what))
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A crosshair for a kill, with a dot for a headshot, a plus for an assist, and a
+/// bookmark for the user's own.
+priv fn event_icon(what: clip.What, ink: ui.Color, mut c: ui.canvas.Ctx) {
+    let pen = ui.canvas.StrokeStyle { ink, width: 2.0 }
+    if what == .Assist { c.line(pt(4.0, 9.0), pt(14.0, 9.0), pen); c.line(pt(9.0, 4.0), pt(9.0, 14.0), pen); return }
+    if what == .Own {
+        let corners = [pt(4.5, 2.0), pt(13.5, 2.0), pt(13.5, 15.5), pt(9.0, 11.5), pt(4.5, 15.5), pt(4.5, 2.0)]
+        for i in 1..corners.len() { c.line(corners[i - 1], corners[i], pen) }
+        return
+    }
+    c.arc(pt(9.0, 9.0), 5.5, 0.0, 6.2832, pen)
+    for (dx, dy) in [(0.0f32, -1.0f32), (0.0, 1.0), (-1.0, 0.0), (1.0, 0.0)] { c.line(pt(9.0 + dx * 3.5, 9.0 + dy * 3.5), pt(9.0 + dx * 8.5, 9.0 + dy * 8.5), pen) }
+    if what == .Headshot { c.arc(pt(9.0, 9.0), 1.0, 0.0, 6.2832, pen) }
+}
+
+priv fn pt(x: f32, y: f32) -> ui.canvas.Pt { ui.canvas.Pt { x, y } }
+
+/// The bar under a clip: press anywhere to go there, and drag either end to trim.
+priv fn timeline(p: Ink, o: Opened, w: f32, mut v: ui.View<Msg>) {
+    let bar = Bar { w, length: o.item.seconds }
+    // The outer sides of the caps.
+    let from = bar.x(o.from) - GRIP_W
+    let to = bar.x(o.to) + NEEDLE_W + GRIP_W
+    let at = bar.x(o.at)
+    // A cap is held where it was pressed, so pressing one does not move it.
+    let (left, right) = (bar.part(bar.x(o.from) + NEEDLE_W / 2.0), bar.part(bar.x(o.to) + NEEDLE_W / 2.0))
+    let held = o.held
+    v.stack("timeline", ui.Box { h: .Fixed(TUBE_H) }) { mut v =>
+        v.rect("track", ui.Box { h: .Fill, style: v.style(groove(p, TUBE_R, false)) })
+        v.on_drag({ e => let at = ui.clamp01(bar.part(e.x - EDGE)); match e.kind { .Start => .Some(.Seek(at)), .Cancel => .None, _ => .Some(.Scrub(at)) } })
+        v.row("kept", ui.Box { h: .Fill }) { mut v => v.decorative(); v.spacer("before", .Fixed(from), .Fill); v.rect("part", ui.Box { w: .Fixed(to - from), h: .Fill, style: v.style(stained(p, TUBE_R)) }) }
+        // It runs as the clip plays.
+        v.row("played", ui.Box { h: .Fill }) { mut v => v.decorative(); v.spacer("before", .Fixed(from), .Fill); tube(p, mut v, std.num.max(std.num.min(at + NEEDLE_W / 2.0, to) - from, 0.0), (o.at * 14.0).to_f32()) }
+        v.row("head", ui.Box { h: .Fill }) { mut v => v.decorative(); v.spacer("before", .Fixed(at), .Fill); needle(p, mut v) }
+        v.row("left", ui.Box { h: .Fill }) { mut v =>
+            v.spacer("before", .Fixed(from), .Fill)
+            grip(p, mut v, true)
+            v.on_drag({ e => match e.kind { .Start => .Some(.Hold(left - bar.part(e.x - EDGE))), .Cancel => .None, _ => .Some(.From(ui.clamp01(bar.part(e.x - EDGE) + held))) } })
+        }
+        v.row("right", ui.Box { h: .Fill }) { mut v =>
+            v.spacer("before", .Fixed(to - GRIP_W), .Fill)
+            grip(p, mut v, false)
+            v.on_drag({ e => match e.kind { .Start => .Some(.Hold(right - bar.part(e.x - EDGE))), .Cancel => .None, _ => .Some(.To(ui.clamp01(bar.part(e.x - EDGE) + held))) } })
+        }
+    }
+}
+
+// ---- Settings ---------------------------------------------------------------------------------
+
+/// Lines rows up with the switches, which bring their own margin.
+priv const ROW: ui.Insets = ui.Insets { left: 16.0, top: 0.0, right: 16.0, bottom: 0.0 }
+
+/// A labelled row of choices. `values` are what each label stands for.
+priv fn choices(p: Ink, mut v: ui.View<Msg>, key: str, tip: Tip, title: str, labels: [str], values: [u32], now: u32, change: |u32| -> Change) -> Tip {
+    told(mut v, key, 44.0, tip) { mut v => v.row("row", ui.Box { align: .Center, h: .Fill, pad: ROW }) { mut v =>
+        v.text("title", title, v.style(text_style(13.5, ui.FACE_REGULAR, p.text)))
+        v.space()
+        chips(p, mut v, labels, place_of(values, now), { i => .Set(change(values[i])) })
+    } }
+}
+
+/// Where `now` is in `values`, or beyond them.
+priv fn place_of(values: [u32], now: u32) -> u64 {
+    for i in 0..values.len() { if values[i] == now { return i } }
+    values.len()
+}
+
+/// `2 kills`
+pub fn counted(n: u64, what: str) -> str { if n == 1 { "1 ${what}" } else { "${n} ${what}s" } }
+
+/// `30 seconds`, `2 minutes`
+priv fn spelled(seconds: u32) -> str { if seconds % 60 == 0 { counted(seconds.to_u64() / 60, "minute") } else { counted(seconds.to_u64(), "second") } }
+
+/// `30 s`, `2 min`
+pub fn short(seconds: u32) -> str { if seconds % 60 == 0 { "${seconds / 60} min" } else { "${seconds} s" } }
+
+/// One hotkey: its keys, what it does, and a way to be rid of it.
+priv fn hotkey_row(s: State, k: u64, mut v: ui.View<Msg>) {
+    let p = s.ink
+    let h = s.settings.hotkeys[k]
+    let choosing = s.choosing == .Some(k)
+    let labels: Vec<str> = ["Record", "Marker", "Screenshot"]
+    let values: Vec<u32> = [RECORD, MARK, 0]
+    for n in [10u32, 30, 60, 120, 300, 600] { if n <= s.settings.seconds { labels.push(short(n)); values.push(n) } }
+    // Longer than Horny Clipper holds: it saves all there is.
+    let does = if h.record { RECORD } else if h.mark { MARK } else { std.num.min(h.seconds, s.settings.seconds) }
+    if !values.any({ n => n == does }) { labels.push(short(does)); values.push(does) }
+    v.row_ix(k, ui.Box { align: .Center, h: .Fixed(48.0), gap: 10.0, pad: ROW }) { mut v =>
+        // Beside the keys there is no room for more than the choices.
+        v.col("what", ui.Box { w: .Hug, gap: 3.0 }) { mut v =>
+            keycap(p, mut v, if choosing { "Press the keys" } else { h.name() }, choosing, .ChooseKey(k))
+        }
+        v.space()
+        chips(p, mut v, labels, place_of(values, does), { i => .Set(.KeyDoes { index: k, seconds: values[i] }) })
+        icon_button(p, mut v, "gone", "Remove this hotkey", "xmark", .Set(.KeyGone(k)))
+    }
+}
+
+/// Three qualities to pick from, which follow the display, and everything they are made of for
+/// those who want it. Then the format, if the graphics card has more than one.
+priv fn quality(s: State, mut v: ui.View<Msg>) -> Tip {
+    let tip = Tip.Nothing
+    let p = s.ink
+    let c = s.settings
+    let now: u32 = match c.preset() { .Low => 0, .Medium => 1, .High => 2, .Custom => 3 }
+    let plan = c.video(s.screen_w, s.screen_h)
+    tip = told(mut v, "quality", 44.0, .Quality) { mut v => v.row("row", ui.Box { align: .Center, h: .Fill, gap: 14.0, pad: ROW }) { mut v =>
+        v.text("title", "Quality", v.style(text_style(13.5, ui.FACE_REGULAR, p.text)))
+        v.space()
+        v.text("means", "${plan.height}p \u{b7} ${plan.fps} fps \u{b7} ${plan.mbps} Mbps", v.style(text_style(12.5, ui.FACE_REGULAR, p.subtle)))
+        chips(p, mut v, ["Low", "Medium", "High", "Custom"], now.to_u64(), { i => .Set(.Quality(i.to_u32())) })
+    } }
+    if now == 3 {
+        tip = tip.or(choices(p, mut v, "height", .Height, "Resolution", ["720p", "1080p", "1440p", "4K", "Same as display"], [720, 1080, 1440, 2160, 0], c.height, { n => .Height(n) }))
+        tip = tip.or(choices(p, mut v, "fps", .Fps, "Frames per second", ["30", "60", "120"], [30, 60, 120], c.fps, { n => .Fps(n) }))
+        tip = tip.or(choices(p, mut v, "mbps", .Mbps, "Bitrate in Mbps, which sets the size", ["Auto", "8", "15", "30", "50", "80", "120"], [0, 8, 15, 30, 50, 80, 120], c.mbps, { n => .Mbps(n) }))
+    }
+    if s.codecs.len() < 2 { return tip }
+    let labels: Vec<str> = []
+    let values: Vec<u32> = []
+    for k in s.codecs {
+        labels.push(match k { .H264 => "H.264, plays anywhere", .Hevc => "HEVC, smaller", .Av1 => "AV1, smallest" })
+        values.push(k.number())
+    }
+    tip.or(choices(p, mut v, "codec", .Codec, "Format", labels.view_of(), values.view_of(), c.codec().number(), { n => .Codec(clip.codec_numbered(n)) }))
+}
+
+/// What to know before choosing a format that not everything plays.
+priv fn format_note(c: clip.Settings) -> str {
+    match c.codec() {
+        .H264 => ""
+        .Hevc => "Windows plays HEVC clips with the HEVC Video Extensions from the Microsoft Store. Some editors cannot open them."
+        .Av1 => "Windows plays AV1 clips with the free AV1 Video Extension. Older graphics cards play them slowly, and some editors cannot open them."
+    }
+}
+
+/// What clips of these settings take.
+priv fn size_row(s: State, mut v: ui.View<Msg>) -> Tip {
+    let p = s.ink
+    told(mut v, "size", 44.0, .Size) { mut v => v.row("row", ui.Box { align: .Center, h: .Fill, gap: 18.0, pad: ROW }) { mut v =>
+        v.text("title", "Size of a clip", v.style(text_style(13.5, ui.FACE_REGULAR, p.text)))
+        v.space()
+        for n in [30u32, 60, 120, 300, 600] {
+            if n > s.settings.seconds { continue }
+            v.row(short(n), ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                v.text("length", short(n), v.style(text_style(12.5, ui.FACE_REGULAR, p.subtle)))
+                v.text("size", size_name(s.settings.megabytes(n, s.screen_w, s.screen_h) * 1_000_000), v.style(text_style(12.5, ui.FACE_MEDIUM, p.text)))
+            }
+        }
+    } }
+}
+
+/// Which microphone goes in clips, or none.
+priv fn microphones(s: State, mut v: ui.View<Msg>) -> Tip {
+    let p = s.ink
+    let on = s.settings.microphone
+    let chosen = s.settings.microphone_id
+    let tip = Tip.Nothing
+    let at = Option<u64>.None
+    for i in 0..s.microphones.len() { if s.microphones[i].id == chosen { at = .Some(i) } }
+    v.col("microphones", ui.Box { pad: ui.Insets { left: 16.0, top: 2.0, right: 16.0, bottom: 10.0 }, gap: 2.0 }) { mut v =>
+        tip = told(mut v, "head", 30.0, .Microphone) { mut v => v.row("row", ui.Box { align: .Center, h: .Fill }) { mut v => v.text("title", "Microphone in your clips", v.style(text_style(13.5, ui.FACE_REGULAR, p.text))) } }
+        v.row("off", ui.Box {}) { mut v => radio(p, mut v, "None", !on, if on { .Set(.Microphone) } else { .Rest }) }
+        if s.microphones.len() == 0 {
+            v.text("none", "No microphone is connected", v.style(text_style(12.5, ui.FACE_REGULAR, p.subtle)))
+        } else {
+            v.row("default", ui.Box {}) { mut v => radio(p, mut v, "The one Windows uses", on && chosen.len() == 0, .PickMicrophone(.None)) }
+            for i in 0..s.microphones.len() {
+                v.row_ix(i, ui.Box {}) { mut v => radio(p, mut v, s.microphones[i].name, on && at == .Some(i), .PickMicrophone(.Some(i))) }
+            }
+        }
+        if on && chosen.len() > 0 && at.is_none() { v.text("gone", "The microphone you picked is not connected, so Horny Clipper uses the one Windows uses until it is back.", v.style(text_style(12.0, ui.FACE_REGULAR, p.subtle))) }
+    }
+    tip
+}
+
+priv fn section(p: Ink, mut v: ui.View<Msg>, key: str, title: str, note: str, body: |mut ui.View<Msg>| -> ()) {
+    let box_ = v.style(ui.Style { pad: ui.Insets.xy(2.0, 8.0), ..glass(p, 16.0) })
+    v.col(key, ui.Box { gap: 8.0 }) { mut v =>
+        v.text("title", title, v.style(text_style(16.0, ui.FACE_SEMIBOLD, p.text)))
+        v.describe_heading()
+        v.col("box", ui.Box { style: box_ }) { mut v => body(mut v) }
+        if note.len() > 0 { v.text("note", note, v.style(text_style(12.5, ui.FACE_REGULAR, p.subtle))) }
+    }
+}
+
+/// A switch with the sound's volume beside it.
+pub fn sound_row(p: Ink, mut v: ui.View<Msg>, key: str, title: str, on: bool, volume: u32, move toggle: Msg, change: |u32| -> Change) {
+    let beside = v.style(ui.Style { pad: ui.Insets { left: 0.0, top: 0.0, right: 76.0, bottom: 0.0 } })
+    v.stack(key, ui.Box { h: .Fixed(42.0) }) { mut v =>
+        switch(p, mut v, "switch", title, on, toggle)
+        v.row("volume", ui.Box { h: .Fill, align: .Center, gap: 10.0, style: beside }) { mut v =>
+            v.space()
+            volume_bar(p, mut v, "slider", "Volume", volume, 150.0, on, { n => .Set(change(n)) })
+            v.row("percent", ui.Box { w: .Fixed(38.0) }) { mut v => v.text("n", "${volume}%", v.style(text_style(12.5, ui.FACE_REGULAR, if on { p.text } else { p.subtle }))) }
+        }
+    }
+}
+
+priv fn files_row(s: State, mut v: ui.View<Msg>) {
+    let p = s.ink
+    let c = s.settings
+    v.row("row", ui.Box { align: .Center, h: .Fixed(48.0), gap: 8.0, pad: ROW }) { mut v =>
+        v.text("title", if c.folder.len() > 0 { c.folder.clone() } else if s.mine.is_some() { "Videos\\Horny Clipper Dev" } else { "Videos\\Horny Clipper" }, v.style(text_style(13.5, ui.FACE_REGULAR, p.text)))
+        v.space()
+        button(p, mut v, "open", "Open", .Glass, .OpenFolder)
+        button(p, mut v, "change", "Change", .Glass, .PickFolder)
+    }
+}
+
+priv fn about_row(s: State, about: str, mut v: ui.View<Msg>) {
+    let p = s.ink
+    v.row("row", ui.Box { align: .Center, h: .Fixed(48.0), gap: 8.0, pad: ROW }) { mut v =>
+        v.text("title", about, v.style(text_style(13.5, ui.FACE_REGULAR, p.text)))
+        v.space()
+        if s.tries_builds() { button(p, mut v, "builds", "Pick a build", .Glass, .Go(.Builds)) }
+        if s.mine.is_none() { button(p, mut v, "check", "Check for updates", .Glass, .Check) }
+    }
+}
+
+/// The settings. Where the colour picker's field is, the colour it was opened from, and
+/// what the pointer is on.
+priv fn settings(s: State, mut v: ui.View<Msg>) -> (ui.Id, ui.Id, Tip) {
+    let p = s.ink
+    let c = s.settings
+    let field = ui.Id.none()
+    let well = ui.Id.none()
+    let tip = Tip.Nothing
+    let side = std.num.max((v.width() - 720.0) / 2.0, EDGE)
+    let pad = v.style(rising(10.0, ui.Style { pad: ui.Insets { left: side, top: 4.0, right: side, bottom: 40.0 } }))
+    v.scroll("settings", ui.Box { h: .Fill, gap: 26.0, style: pad }) { mut v =>
+        let about = if s.mine is .Some(m) { "Horny Clipper, ${build_name(m.pr)}" } else if s.version.len() > 0 { "Horny Clipper ${s.version}, updates itself" } else { "Horny Clipper, a development copy" }
+        section(p, mut v, "looks", "Appearance", "") { mut v =>
+            let (a, b, about) = appearance(s, std.num.min(v.width() - EDGE * 2.0, 720.0) - 4.0, mut v)
+            field = a
+            well = b
+            tip = about
+        }
+        section(p, mut v, "keys", "Hotkeys", "They work whatever window is in front, also with Ctrl or Shift held down in a game. Any key will do, and it still works in other programs. Click the keys to change them.") { mut v =>
+            for k in 0..c.hotkeys.len() { tip = tip.or(told(mut v, "key${k}", 48.0, .Hotkey) { mut v => hotkey_row(s, k, mut v) }) }
+            // The recorder asks Windows for at most 16.
+            if c.hotkeys.len() < 16 { tip = tip.or(told(mut v, "add", 48.0, .AddKey) { mut v => v.row("row", ui.Box { align: .Center, h: .Fill, pad: ROW }) { mut v => button(p, mut v, "add", "Add a hotkey", .Glass, .AddKey) } }) }
+        }
+        section(p, mut v, "recording", "Recording", format_note(c)) { mut v =>
+            tip = tip.or(quality(s, mut v))
+            tip = tip.or(choices(p, mut v, "blur", .Blur, "Motion blur", ["Off", "Light", "Medium", "Strong"], [0, 1, 2, 3], c.blur, { n => .Blur(n) }))
+            tip = tip.or(choices(p, mut v, "seconds", .Seconds, "How far back a clip can go", ["30 s", "1 min", "2 min", "3 min", "5 min", "10 min"], [30, 60, 120, 180, 300, 600], c.seconds, { n => .Seconds(n) }))
+            if s.displays > 1 {
+                let n = std.num.min(s.displays, 4).to_u64() + 1
+                tip = tip.or(choices(p, mut v, "display", .Display, "Desktop to record", ["Follow me", "1", "2", "3", "4"][0..n], [0u32, 1, 2, 3, 4][0..n], c.display, { n => .Display(n) }))
+            }
+            tip = tip.or(size_row(s, mut v))
+        }
+        section(p, mut v, "games", "Games", "") { mut v =>
+            tip = tip.or(told(mut v, "after", 42.0, .OpenAfter) { mut v => switch(p, mut v, "switch", "Open Horny Clipper after a game you clipped", c.open_after, .Set(.OpenAfter)) })
+        }
+        section(p, mut v, "sound", "Sound", "") { mut v =>
+            tip = tip.or(told(mut v, "sound", 42.0, .Sound) { mut v => switch(p, mut v, "switch", "Record what you hear", c.sound, .Set(.Sound)) })
+            tip = tip.or(microphones(s, mut v))
+        }
+        section(p, mut v, "effects", "Sound effects", "") { mut v =>
+            tip = tip.or(effects(s, std.num.min(v.width() - EDGE * 2.0, 720.0) - 4.0, mut v))
+        }
+        section(p, mut v, "files", "Files", "") { mut v =>
+            tip = tip.or(told(mut v, "folder", 48.0, .Folder) { mut v => files_row(s, mut v) })
+            tip = tip.or(told(mut v, "notify", 42.0, .Notify) { mut v => switch(p, mut v, "switch", "Show a notification when you save something outside a game", c.notify, .Set(.Notify)) })
+            tip = tip.or(told(mut v, "autostart", 42.0, .Autostart) { mut v => switch(p, mut v, "switch", "Start with Windows", c.autostart, .Set(.Autostart)) })
+        }
+        section(p, mut v, "about", "About", "") { mut v =>
+            tip = tip.or(told(mut v, "version", 48.0, .About) { mut v => about_row(s, about, mut v) })
+            if s.mine.is_none() && has_builds() { tip = tip.or(told(mut v, "builds", 42.0, .Builds) { mut v => switch(p, mut v, "switch", "Offer builds that are not released yet", c.builds, .Set(.Builds)) }) }
+        }
+    }
+    v.key(.Escape, ui.Mods {}, if s.picking.is_some() { .PickCancel } else { .Go(.Clips) })
+    (field, well, tip)
+}
+
+/// The released Horny Clipper and the builds to try.
+priv fn builds(s: State, mut v: ui.View<Msg>) {
+    let p = s.ink
+    let side = std.num.max((v.width() - 720.0) / 2.0, EDGE)
+    let pad = v.style(rising(10.0, ui.Style { pad: ui.Insets { left: side, top: 4.0, right: side, bottom: 40.0 } }))
+    v.scroll("builds", ui.Box { h: .Fill, gap: 26.0, style: pad }) { mut v =>
+        section(p, mut v, "stable", "Stable", "") { mut v =>
+            if s.stable is .Some(r) {
+                build_row(s, "stable", "Horny Clipper ${r.version}", "", r, s.mine.is_none(), .Try(.None), mut v)
+            } else { no_row(p, s.no_builds, mut v) }
+        }
+        section(p, mut v, "dev", "Builds to try", "") { mut v =>
+            if s.builds.len() == 0 { no_row(p, s.no_builds, mut v) }
+            for b in s.builds {
+                let here = if s.mine is .Some(m) { m.pr == b.pr } else { false }
+                let title = if b.pr == 0 { "Everything for the next release" } else { b.title.clone() }
+                build_row(s, "build${b.pr}", title, "${build_name(b.pr)} \u{b7} ${when(b.made, s)}", b.release, here, .Try(.Some(b.pr)), mut v)
+            }
+        }
+    }
+    v.key(.Escape, ui.Mods {}, .Go(.Clips))
+}
+
+priv fn no_row(p: Ink, why: str, mut v: ui.View<Msg>) {
+    v.row("none", ui.Box { align: .Center, h: .Fixed(60.0), pad: ROW }) { mut v => v.text("text", why, v.style(text_style(13.5, ui.FACE_REGULAR, p.muted))) }
+}
+
+/// `here` when it is what runs now, or an earlier build of the same is.
+priv fn build_row(s: State, key: str, title: str, note: str, r: clip.Release, here: bool, move msg: Msg, mut v: ui.View<Msg>) {
+    let p = s.ink
+    v.row(key, ui.Box { align: .Center, h: .Fixed(60.0), gap: 12.0, pad: ROW }) { mut v =>
+        v.col("what", ui.Box { gap: 3.0 }) { mut v =>
+            v.text("title", title, v.style(text_style(13.5, ui.FACE_MEDIUM, p.text)))
+            if note.len() > 0 { v.text("note", note, v.style(text_style(12.0, ui.FACE_REGULAR, p.subtle))) }
+        }
+        let coming = s.updating && if s.release is .Some(new) { new.version == r.version } else { false }
+        if coming { v.text("coming", "${s.fetched * 100 / std.num.max(r.bytes, 1)}%", v.style(text_style(13.0, ui.FACE_MEDIUM, p.text))) }
+        else if here && !clip.newer(r.version, s.version) { v.text("here", "Running", v.style(text_style(13.0, ui.FACE_REGULAR, p.muted))) }
+        else { button(p, mut v, "try", if here { "Update" } else { "Switch" }, if here { .Blood } else { .Glass }, msg) }
+    }
+}
+
+/// `#12`, as GitHub calls the pull request.
+priv fn build_name(pr: u64) -> str { if pr == 0 { "main" } else { "#${pr}" } }
+
+// ---- Words ------------------------------------------------------------------------------------
+
+/// `83.4` to `1:23`, and `4983.0` to `1:23:03`.
+pub fn clock(seconds: f64) -> str {
+    let n = std.num.max(seconds + 0.05, 0.0).to_u64()
+    if n < 3600 { "${n / 60}:${two(n % 60)}" } else { "${n / 3600}:${two(n / 60 % 60)}:${two(n % 60)}" }
+}
+
+priv fn two(n: u64) -> str { if n < 10 { "0${n}" } else { "${n}" } }
+
+priv fn tenths(seconds: f64) -> str { std.text.fmt_f64_fixed(seconds, 1) }
+
+pub fn size_name(bytes: u64) -> str {
+    if bytes < 1_000_000 { "${std.num.max(bytes / 1000, 1)} KB" } else if bytes < 10_000_000 { "${std.text.fmt_f64_fixed(bytes.to_f64() / 1_000_000.0, 1)} MB" } else if bytes < 1_000_000_000 { "${bytes / 1_000_000} MB" } else { "${std.text.fmt_f64_fixed(bytes.to_f64() / 1_000_000_000.0, 1)} GB" }
+}
+
+/// `Today, 10:42 PM`
+priv fn when(saved: i64, s: State) -> str { "${day_name(day_of(saved, s.zone), day_of(s.today, s.zone))}, ${time_name(saved, s.zone)}" }
+
+pub fn time_name(ns: i64, zone: i64) -> str {
+    let s = (ns / 1_000_000_000 + zone) % 86_400
+    let h = s / 3600
+    let m = s % 3600 / 60
+    "${if h % 12 == 0 { 12 } else { h % 12 }}:${if m < 10 { "0" } else { "" }}${m} ${if h < 12 { "AM" } else { "PM" }}"
+}
+
+test "times and sizes read naturally" {
+    assert clock(83.4) == "1:23" && clock(9.98) == "0:10" && clock(4983.0) == "1:23:03"
+    assert size_name(34_200_000) == "34 MB" && size_name(1_260_000) == "1.3 MB" && size_name(900) == "1 KB" && size_name(6_730_000_000) == "6.7 GB"
+    assert time_name(0, 0) == "12:00 AM" && time_name(13 * 3600 * 1_000_000_000, 60) == "1:01 PM"
+}

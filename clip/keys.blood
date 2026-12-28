@@ -1,0 +1,128 @@
+/// Hotkeys: what they are called, and which keys may be one.
+namespace clip
+
+/// A key with the keys held down with it, and what it does.
+@derive(std.Json, Eq, Copy)
+pub struct Hotkey {
+    /// Windows' number for the key.
+    pub key: u32 = 0
+    /// `ALT`, `CTRL`, `SHIFT` and `WIN` together, numbered as Windows does for hotkeys.
+    pub with: u32 = 0
+    /// The length of the clip it saves, or 0 for a screenshot.
+    pub seconds: u32 = 30
+    /// It starts a recording, or stops it, whatever `seconds` says.
+    pub record: bool = false
+    /// It marks the moment.
+    pub mark: bool = false
+}
+
+pub const ALT: u32 = 1
+pub const CTRL: u32 = 2
+pub const SHIFT: u32 = 4
+pub const WIN: u32 = 8
+
+/// What new installations start with: keys that games and other recorders leave alone.
+pub fn first_hotkeys() -> Vec<Hotkey> {
+    [Hotkey { key: 0x75, with: ALT, seconds: 30 }, Hotkey { key: 0x76, with: ALT, seconds: 0 }, Hotkey { key: 0x77, with: ALT, record: true }, Hotkey { key: 0x74, with: ALT, mark: true }]
+}
+
+/// Whether it saves something, as `seconds` says.
+pub fn Hotkey.saves(h: Hotkey) -> bool { !h.record && !h.mark }
+
+/// `Ctrl + Alt + F8`
+pub fn Hotkey.name(h: Hotkey) -> str {
+    let out = ""
+    if h.with & CTRL != 0 { out = "Ctrl + " }
+    if h.with & ALT != 0 { out = "${out}Alt + " }
+    if h.with & SHIFT != 0 { out = "${out}Shift + " }
+    if h.with & WIN != 0 { out = "${out}Win + " }
+    "${out}${key_name(h.key)}"
+}
+
+priv const NAMES: [(u32, str); 40] = [
+    (0x08, "Backspace"), (0x09, "Tab"), (0x0d, "Enter"), (0x13, "Pause"), (0x14, "Caps Lock"), (0x20, "Space"), (0x21, "Page Up"), (0x22, "Page Down")
+    (0x23, "End"), (0x24, "Home"), (0x25, "Left"), (0x26, "Up"), (0x27, "Right"), (0x28, "Down"), (0x2c, "Print Screen"), (0x2d, "Insert"), (0x2e, "Delete")
+    (0x6a, "Numpad *"), (0x6b, "Numpad +"), (0x6d, "Numpad -"), (0x6e, "Numpad ."), (0x6f, "Numpad /"), (0x90, "Num Lock"), (0x91, "Scroll Lock")
+    (0xad, "Mute"), (0xae, "Volume Down"), (0xaf, "Volume Up"), (0xb0, "Next Track"), (0xb1, "Previous Track"), (0xb2, "Stop"), (0xb3, "Play")
+    (0xba, ";"), (0xbb, "="), (0xbc, ","), (0xbd, "-"), (0xbe, "."), (0xbf, "/"), (0xc0, "`"), (0xdb, "["), (0xdd, "]")
+]
+
+priv fn key_name(key: u32) -> str {
+    for n in NAMES { if n.0 == key { return n.1.clone() } }
+    if key >= 0x70 && key <= 0x87 { return "F${key - 0x6f}" }
+    if key >= 0x60 && key <= 0x69 { return "Numpad ${key - 0x60}" }
+    if key == 0xdc { return "\\" }
+    if key == 0xde { return "'" }
+    if key >= 0x30 && key <= 0x39 || key >= 0x41 && key <= 0x5a { return std.text.from_utf8_lossy([key.to_u8()]) }
+    "Key ${key}"
+}
+
+/// Whether this is only a key that is held down with others.
+pub fn is_modifier(key: u32) -> bool { key >= 0x10 && key <= 0x12 || key == 0x5b || key == 0x5c || key >= 0xa0 && key <= 0xa5 }
+
+/// Whether both are the same keys.
+pub fn Hotkey.same(h: Hotkey, other: Hotkey) -> bool { h.key == other.key && h.with == other.with }
+
+/// The keys held down for which this hotkey works too: players hold Ctrl to crouch and Shift to run.
+pub fn Hotkey.also(h: Hotkey) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for extra in [CTRL, SHIFT, CTRL | SHIFT] { if h.with & extra == 0 { out.push(h.with | extra) } }
+    out
+}
+
+/// The hotkey meant by a key and what is held down with it: one with just these keys, or else one that
+/// works with Ctrl or Shift held down too.
+pub fn pressed(all: Vec<Hotkey>, key: u32, with: u32) -> Option<Hotkey> {
+    for h in all { if h.key != 0 && h.key == key && h.with == with { return .Some(h) } }
+    for h in all { if h.key != 0 && h.key == key && h.also().contains(with) { return .Some(h) } }
+    .None
+}
+
+/// The keys that are down, to tell a press from the repeats of a key that is held.
+pub struct Held { priv last: Vec<i64> }
+pub fn Held.new() -> Held { Held { last: Vec.filled<i64>(256, NEVER_DOWN) } }
+priv const NEVER_DOWN: i64 = -1
+/// Windows waits at most a second before it repeats a key. When letting go went unheard, as while the
+/// screen was locked, the key counts as let go after this.
+priv const REPEATS: i64 = 11_000_000
+
+/// Notes that a key went down or repeats, at `now` in 100 ns. True when it was not down before.
+pub fn Held.down(mut h: Held, key: u32, now: i64) -> bool {
+    if key >= 255 { return false }
+    let i = key.to_u64()
+    let new = h.last[i] == NEVER_DOWN || now - h.last[i] > REPEATS
+    h.last[i] = now
+    new
+}
+
+pub fn Held.up(mut h: Held, key: u32) { if key < 256 { h.last[key.to_u64()] = NEVER_DOWN } }
+
+test "hotkeys are named" {
+    assert Hotkey { key: 0x75, with: ALT }.name() == "Alt + F6"
+    assert Hotkey { key: 0x53, with: CTRL | SHIFT }.name() == "Ctrl + Shift + S"
+    assert Hotkey { key: 0xdb }.name() == "["
+    assert is_modifier(0x11) && is_modifier(0xa4) && !is_modifier(0x41)
+}
+
+test "any key can be a hotkey, and the closest one is meant" {
+    let all: Vec<Hotkey> = [Hotkey { key: 0xdb, seconds: 30 }, Hotkey { key: 0xdb, with: CTRL, seconds: 60 }, Hotkey {}]
+    let .Some(plain) = pressed(all, 0xdb, 0) else { assert false; return }
+    let .Some(ctrl) = pressed(all, 0xdb, CTRL) else { assert false; return }
+    let .Some(running) = pressed(all, 0xdb, SHIFT) else { assert false; return }
+    assert plain.seconds == 30 && ctrl.seconds == 60 && running.seconds == 30
+    assert pressed(all, 0xdb, ALT).is_none() && pressed(all, 0xdd, 0).is_none() && pressed(all, 0, 0).is_none()
+}
+
+test "a key that is held is one press" {
+    let h = Held.new()
+    assert h.down(0xdb, 0) && !h.down(0xdb, 5_000_000) && !h.down(0xdb, 5_300_000)
+    h.up(0xdb)
+    assert h.down(0xdb, 5_400_000) && h.down(0x41, 5_400_000)
+    assert h.down(0xdb, 60_000_000)
+    assert !h.down(255, 0)
+}
+
+test "a hotkey works while running and crouching" {
+    assert Hotkey { key: 0x75, with: ALT }.also() == [ALT | CTRL, ALT | SHIFT, ALT | CTRL | SHIFT]
+    assert Hotkey { key: 0x75, with: CTRL }.also() == [CTRL | SHIFT]
+}

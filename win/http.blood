@@ -1,0 +1,96 @@
+/// Downloads and uploads over HTTPS with Windows' own client, which brings the certificates and proxy
+/// settings with it.
+namespace win
+
+pub struct Download { session: u64, connect: u64, request: u64 }
+
+/// Starts fetching `https://host/path`, following redirects.
+pub fn Download.open(host: str, path: str) -> Download needs { Os } fails { Error } {
+    let session = some(Api.http_open(wide("Horny Clipper").view_of(), 4, 0, 0, 0), "use the network")?
+    // WINHTTP_FLAG_SECURE
+    let connect = Api.http_connect(session, wide(host).view_of(), 443, 0)
+    let request = if connect == 0 { 0 } else { Api.http_request(connect, wide("GET").view_of(), wide(path).view_of(), 0, 0, 0, 0x80_0000) }
+    let d = Download { session, connect, request }
+    let sent = request != 0 && Api.http_send(request, 0, 0, 0, 0, 0, 0) != 0 && Api.http_receive(request, 0) != 0
+    if !sent {
+        let code = Api.last_error()
+        d.close()
+        fail Error { what: "reach ${host}", hr: code }
+    }
+    let status: u32 = 0
+    let bytes: u32 = 4
+    // WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER
+    let _ = Api.http_header(request, 0x2000_0013, 0, mut status, mut bytes, 0)
+    if status != 200 { d.close(); fail Error { what: "get what it needs from ${host} (HTTP ${status})", hr: status } }
+    d
+}
+
+/// Reads up to `into.len()` bytes; 0 at the end.
+pub fn Download.read(d: Download, mut into: Vec<u8>) -> u64 needs { Os } fails { Error } {
+    let got: u32 = 0
+    let n = into.len().to_u32()
+    if Api.http_read(d.request, mut into.view_of_mut(), n, mut got) == 0 { fail Error { what: "finish a download", hr: Api.last_error() } }
+    got.to_u64()
+}
+
+pub fn Download.close(d: Download) needs { Os } {
+    for h in [d.request, d.connect, d.session] { if h != 0 { let _ = Api.http_close(h) } }
+}
+
+/// A form on its way to a server.
+pub struct Upload { session: u64, connect: u64, request: u64, host: str }
+
+/// Starts sending `total` bytes of the kind `kind` to `https://host/path`, or without the s to a server of a test.
+pub fn Upload.open(host: str, port: u32, secure: bool, path: str, kind: str, total: u32) -> Upload needs { Os, std.Unsafe } fails { Error } {
+    let session = some(Api.http_open(wide("Horny Clipper").view_of(), 4, 0, 0, 0), "use the network")?
+    let connect = Api.http_connect(session, wide(host).view_of(), port, 0)
+    let request = if connect == 0 { 0 } else { Api.http_request(connect, wide("POST").view_of(), wide(path).view_of(), 0, 0, 0, if secure { 0x80_0000 } else { 0 }) }
+    let u = Upload { session, connect, request, host: host.clone() }
+    let units = wide("Content-Type: ${kind}\r\n")
+    let p = zalloc(units.len() * 2)
+    for i in 0..units.len() { wr16(p, i * 2, units[i]) }
+    // A server may take a while over a large file before it answers: WINHTTP_OPTION_RECEIVE_TIMEOUT and
+    // WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT.
+    let patience = zalloc(4)
+    wr32(patience, 0, 180_000)
+    let sent = request != 0 && Api.http_option(request, 6, patience, 4) != 0 && Api.http_option(request, 7, patience, 4) != 0 && Api.http_send(request, p, (units.len() - 1).to_u32(), 0, 0, total, 0) != 0
+    let code = if sent { 0 } else { Api.last_error() }
+    Api.mem_free(p)
+    Api.mem_free(patience)
+    if !sent { u.close(); fail Error { what: "reach ${host}", hr: code } }
+    u
+}
+
+pub fn Upload.write(u: Upload, bytes: [u8]) needs { Os } fails { Error } {
+    let from: u64 = 0
+    while from < bytes.len() {
+        let wrote: u32 = 0
+        if Api.http_write(u.request, bytes[from..bytes.len()], (bytes.len() - from).to_u32(), mut wrote) == 0 || wrote == 0 { fail Error { what: "keep the connection to ${u.host}", hr: Api.last_error() } }
+        from += wrote.to_u64()
+    }
+}
+
+/// The most of an answer that is read. A link is much shorter, and a page about an error is no use.
+priv const MOST_ANSWER: u64 = 4096
+
+/// What the server says once it has everything. It may come in pieces.
+pub fn Upload.finish(u: Upload) -> str needs { Os } fails { Error } {
+    if Api.http_receive(u.request, 0) == 0 { fail Error { what: "get an answer from ${u.host}", hr: Api.last_error() } }
+    let status: u32 = 0
+    let bytes: u32 = 4
+    let _ = Api.http_header(u.request, 0x2000_0013, 0, mut status, mut bytes, 0)
+    if status != 200 { fail Error { what: "make a link: ${u.host} did not take it (HTTP ${status})", hr: status } }
+    let answer: Vec<u8> = []
+    while answer.len() < MOST_ANSWER {
+        let part = Vec.zeroed_u8(1024)
+        let got: u32 = 0
+        if Api.http_read(u.request, mut part.view_of_mut(), 1024, mut got) == 0 { fail Error { what: "read the answer of ${u.host}", hr: Api.last_error() } }
+        if got == 0 { break }
+        for i in 0..got.to_u64() { answer.push(part[i]) }
+    }
+    std.text.from_utf8_lossy(answer)
+}
+
+pub fn Upload.close(u: Upload) needs { Os } {
+    for h in [u.request, u.connect, u.session] { if h != 0 { let _ = Api.http_close(h) } }
+}

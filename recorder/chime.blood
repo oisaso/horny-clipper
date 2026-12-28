@@ -1,0 +1,108 @@
+/// The sounds that answer a press. They play when the press arrives, before anything is saved.
+namespace recorder
+
+/// The user's own sounds, by event, and what Windows plays from.
+pub struct Chimes {
+    own: Vec<Vec<u8>> = []
+    playing: u64 = 0
+    /// The one before. Windows was told to stop, but may take a moment to let go of it.
+    last: u64 = 0
+}
+
+/// What makes a sound, in the order of `clip.EVENTS`.
+@derive(Copy, Eq) pub enum Sound { Clip, Screenshot, Start, Stop, Mark }
+
+/// The number a request has for a sound.
+pub fn sound_of(n: u64) -> Sound { match n { 1 => .Screenshot, 2 => .Start, 3 => .Stop, 4 => .Mark, _ => .Clip } }
+
+priv fn Sound.event(w: Sound) -> u64 { match w { .Clip => 0, .Screenshot => clip.SCREENSHOT_EVENT, .Start => 2, .Stop => 3, .Mark => 4 } }
+
+/// Reads the own sounds that are chosen, so that a press need not wait for the disk.
+pub fn Chimes.follow(mut c: Chimes, s: clip.Settings) needs { win.Os, std.Unsafe, std.sys.Fs } {
+    c.own = []
+    for i in 0..clip.EVENTS.len() {
+        let mine: Vec<u8> = if s.tune(i) != clip.OWN_TUNE { [] } else { try { std.sys.Fs.read(win.sound_path(i))? } catch { std.sys.IoError { .. } => [] } }
+        c.own.push(if clip.wav_rate(mine).is_some() { mine } else { [] })
+    }
+}
+
+/// The sounds that come with Horny Clipper, in the order of `clip.TUNES`.
+priv fn tune(n: u32) -> Vec<u8> {
+    match n {
+        1 => POP[..].to_vec()
+        2 => THUMP[..].to_vec()
+        3 => CASSETTE[..].to_vec()
+        4 => WHOOSH[..].to_vec()
+        5 => ARCADE[..].to_vec()
+        6 => LASER[..].to_vec()
+        7 => RISE[..].to_vec()
+        8 => FALL[..].to_vec()
+        9 => TICK[..].to_vec()
+        10 => SHUTTER[..].to_vec()
+        11 => DROP[..].to_vec()
+        _ => SNAP[..].to_vec()
+    }
+}
+
+/// What is heard for `which` and how loud, in percent. An own sound that cannot be played gives way to the first one.
+pub fn Chimes.pick(c: Chimes, s: clip.Settings, which: Sound) -> (Vec<u8>, u32) {
+    let (on, volume) = if which == .Screenshot { (s.screenshot_sound, s.screenshot_volume) } else { (s.clip_sound, s.clip_volume) }
+    if !on || volume == 0 { return ([], 0) }
+    let event = which.event()
+    let n = s.tune(event)
+    if n != clip.OWN_TUNE { return (tune(n), volume) }
+    if event < c.own.len() && c.own[event].len() > 0 { return (c.own[event].clone(), volume) }
+    (tune(clip.FIRST_TUNES[event]), volume)
+}
+
+/// Plays `wav` at `volume` percent, in the place of what is still playing.
+pub fn Chimes.play(mut c: Chimes, wav: [u8], volume: u32) needs { win.Os, std.Unsafe } {
+    let _ = win.Api.play_sound(0, 0, 0)
+    win.Api.mem_free(c.last)
+    c.last = c.playing
+    c.playing = 0
+    if wav.len() <= clip.WAV_HEAD { return }
+    let memory = win.zalloc(wav.len())
+    if memory == 0 { return }
+    let _ = win.Api.copy_in(memory, wav, wav.len())
+    // Ears hear steps of the square as even.
+    let gain = (volume * volume).to_i32()
+    let at = clip.WAV_HEAD
+    while at + 1 < wav.len() {
+        let raw = wav[at].to_i32() | wav[at + 1].to_i32() << 8
+        let sample = if raw >= 0x8000 { raw - 0x10000 } else { raw }
+        win.wr16(memory, at, (sample * gain / 10_000 & 0xffff).to_u16())
+        at += 2
+    }
+    c.playing = memory
+    // SND_ASYNC | SND_NODEFAULT | SND_MEMORY
+    let _ = win.Api.play_sound(memory, 0, 7)
+}
+
+test "every sound is one that Windows can play, and short" {
+    for i in 0..clip.TUNES.len() {
+        let d = tune(i.to_u32())
+        assert clip.wav_rate(d).is_some() && clip.wav_length(d) > 100 && clip.wav_length(d) < 1400
+        for k in i + 1..clip.TUNES.len() { assert d != tune(k.to_u32()) }
+    }
+}
+
+test "each event has the sound that was chosen for it, and none when it is off" {
+    let s = clip.Settings.read("{}")
+    let c = Chimes {}
+    assert c.pick(s, .Clip) == (tune(0), 50) && c.pick(s, .Screenshot) == (tune(10), 75) && c.pick(s, .Start).0 == tune(7) && c.pick(s, .Mark).0 == tune(9)
+    s.tunes[0] = 5
+    assert c.pick(s, .Clip).0 == tune(5) && c.pick(s, .Stop).0 == tune(8)
+    s.clip_sound = false
+    assert c.pick(s, .Clip).0.len() == 0 && c.pick(s, .Mark).0.len() == 0 && c.pick(s, .Screenshot).0.len() > 0
+    s.screenshot_volume = 0
+    assert c.pick(s, .Screenshot).0.len() == 0
+}
+
+test "an own sound is played, and the first one when its file is gone" {
+    let s = clip.Settings.read("{\"tunes\":[100,10,7,8,9],\"own_sounds\":[\"a.mp3\",\"\",\"\",\"\",\"\"]}")
+    let c = Chimes { own: [[1, 2, 3], [], [], [], []] }
+    assert c.pick(s, .Clip).0 == [1u8, 2, 3]
+    c.own = [[], [], [], [], []]
+    assert c.pick(s, .Clip).0 == tune(0)
+}

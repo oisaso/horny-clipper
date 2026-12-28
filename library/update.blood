@@ -1,0 +1,38 @@
+/// Updates. Releases are on GitHub, packed by Velopack: a feed lists the packages, and Velopack's
+/// `Update.exe`, which the installer put next to Horny Clipper's folder, swaps one in. There is one track.
+namespace library
+
+/// Whether there are builds to try that are not released. `tools/ship.sh` and releases are all there is now.
+pub fn has_builds() -> bool { false }
+
+/// Looks for a release newer than this one. A dev build stays until the user changes to another.
+pub fn check() -> Option<clip.Release> needs { win.Os, std.Unsafe, std.sys.Fs } fails { win.Error } {
+    let current = win.installed()
+    if current.len() == 0 || win.is_dev() { return .None }
+    let feed = download_text(win.FEED)?
+    try { clip.newest(feed, current)? } catch { std.json.Bad { .. } => fail win.Error { what: "read the list of releases", hr: 0 } }
+}
+
+/// A small file from the releases.
+pub fn download_text(path: str) -> str needs { win.Os } fails { win.Error } {
+    std.text.from_utf8_lossy(win.fetch_release(path, 4_000_000, { _ => true })?.view_of())
+}
+
+/// Downloads a release and checks it. `progress` gets the bytes so far, and stops it with false.
+pub fn fetch(r: clip.Release, progress: |u64| -> bool) -> str needs { win.Os, std.Unsafe, std.sys.Fs } fails { win.Error, std.sys.IoError } {
+    let dir = "${win.root()}\\packages"
+    std.sys.Fs.make_dir_all(dir)?
+    let path = "${dir}\\${r.file}"
+    let all = win.fetch_release("/download/${r.tag}/${r.file}", r.bytes, progress)?
+    if !win.is_whole(all.view_of(), r) { fail win.Error { what: "download the update whole", hr: 0 } }
+    // Only the newest package stays; changing between builds would gather them.
+    for e in entries(dir) { if e.name.ends_with(".nupkg") { let _ = try { std.sys.Fs.remove("${dir}\\${e.name}")?; true } catch { std.sys.IoError { .. } => false } } }
+    std.sys.Fs.write(path, all)?
+    path
+}
+
+/// Hands over to `Update.exe`, which waits for this program to end, installs, and starts Horny Clipper.
+pub fn install(package: str) needs { win.Os, std.Unsafe } {
+    let _ = win.ask(win.ASK_QUIT, 0, 0)
+    win.open_path("${win.folder_of(win.folder_of(win.program_path()))}\\Update.exe", "--silent apply --waitPid ${win.Api.process_id()} --package \"${package}\"")
+}

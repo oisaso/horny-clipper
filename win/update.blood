@@ -1,0 +1,78 @@
+/// Where this copy of Horny Clipper is installed, and the folder that the next version of it is put in.
+///
+/// `tools/ship.sh` copies a package and the list of packages to that folder, and the recorder installs it when
+/// nobody needs Horny Clipper for a moment. The recorder puts new releases from GitHub there too.
+namespace win
+
+/// The folder Velopack keeps this installation in, or empty when Horny Clipper was not installed by it.
+pub fn root() -> str needs { Os, std.sys.Fs } {
+    let here = folder_of(program_path())
+    let there = try { std.sys.Fs.exists("${here}\\sq.version")? && std.sys.Fs.exists("${folder_of(here)}\\Update.exe")? } catch { std.sys.IoError { .. } => false }
+    if there { folder_of(here) } else { "" }
+}
+
+/// The installed version, from the manifest Velopack puts beside the program.
+pub fn installed() -> str needs { Os, std.sys.Fs } {
+    if root().len() == 0 { return "" }
+    let text = try { std.sys.Fs.read_text("${folder_of(program_path())}\\sq.version")? } catch { std.sys.IoError { .. } | std.Malformed { .. } => return "" }
+    let from = try { text.find("<version>")? } catch { std.NotFound {} => return "" }
+    let to = try { text.find("</version>")? } catch { std.NotFound {} => return "" }
+    if to <= from + 9 { "" } else { text[from + 9..to].clone() }
+}
+
+/// The list of packages in the folder of updates.
+pub const UPDATES_FEED: str = "releases.win.json"
+pub const FOLDER_PROFILE: Guid = Guid { lo: 0x4760_0e22_5e6c_858fu64, hi: 0x7371_b617_33ea_fe9au64 }
+
+pub fn updates_folder() -> str needs { Os, std.Unsafe } { "${known_folder(FOLDER_PROFILE)}\\.hornyclipper\\updates" }
+
+priv const HOST: str = "github.com"
+/// Where Horny Clipper is released.
+priv const RELEASES: str = "/oisaso/horny-clipper/releases"
+/// Lists the packages of the newest release. Prereleases do not count.
+pub const FEED: str = "/latest/download/releases.win.json"
+
+/// A file of the releases, of up to `most` bytes. `progress` gets the bytes so far, and stops it with false.
+pub fn fetch_release(path: str, most: u64, progress: |u64| -> bool) -> Vec<u8> needs { Os } fails { Error } {
+    let d = Download.open(HOST, "${RELEASES}${path}")?
+    defer d.close()
+    let all: Vec<u8> = []
+    let part = Vec.zeroed_u8(262_144)
+    loop {
+        let n = d.read(mut part)?
+        if n == 0 { return all }
+        all.push_bytes(part[0..n])
+        if all.len() > most || !progress(all.len()) { fail Error { what: "finish a download", hr: 0 } }
+    }
+}
+
+/// Whether these bytes are the package that the list describes.
+pub fn is_whole(all: [u8], r: clip.Release) -> bool { all.len() == r.bytes && hex(std.crypto.sha256(all)) == r.sha256 }
+
+/// Whether the file at `path` is the package that the list describes.
+pub fn is_package(path: str, r: clip.Release) -> bool needs { std.sys.Fs } {
+    let all = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return false }
+    is_whole(all.view_of(), r)
+}
+
+/// The library sets this on its window while closing it would be in the way.
+pub const BUSY: str = "HornyClipperBusy"
+
+/// How long nobody has touched the mouse or keyboard, in milliseconds.
+pub fn untouched() -> u32 needs { Os, std.Unsafe } {
+    // LASTINPUTINFO
+    let p = zalloc(8)
+    wr32(p, 0, 8)
+    let known = Api.last_input(p) != 0
+    let at = rd32(p, 4)
+    Api.mem_free(p)
+    // The clock starts again after 49 days.
+    if known { Api.tick_count().wrapping_sub(at) } else { 0 }
+}
+
+pub fn hex(bytes: [u8]) -> str {
+    let s = ""
+    for b in bytes { s.push(std.text.fmt_hex_u64(b.to_u64(), 2)) }
+    s
+}
+

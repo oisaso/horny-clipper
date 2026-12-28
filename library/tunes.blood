@@ -1,0 +1,80 @@
+/// The part of the settings about the sounds that answer a press: how loud they are, and which one each event has. The
+/// recorder plays them, so what is chosen is heard as it will be.
+namespace library
+
+priv const TUNE_H: f32 = 34.0
+priv const TUNE_KINDS: str = "*.wav;*.mp3;*.m4a;*.aac;*.flac;*.ogg;*.wma;*.mp4"
+
+/// `w` is how wide it is.
+pub fn effects(s: State, w: f32, mut v: ui.View<Msg>) -> Tip {
+    let p = s.ink
+    let c = s.settings
+    let room = w - INSET * 2.0
+    let event = std.num.min(s.tuning, clip.EVENTS.len() - 1)
+    let now = c.tune(event)
+    let tip = told(mut v, "clip", 42.0, .ClipSound) { mut v => sound_row(p, mut v, "row", "Sound for clips, recordings and markers", c.clip_sound, c.clip_volume, .Set(.ClipSound), { n => .ClipVolume(n) }) }
+    tip = tip.or(told(mut v, "screenshot", 42.0, .ScreenshotSound) { mut v => sound_row(p, mut v, "row", "Sound for screenshots", c.screenshot_sound, c.screenshot_volume, .Set(.ScreenshotSound), { n => .ScreenshotVolume(n) }) })
+    tip = tip.or(told(mut v, "events", 48.0, .Tunes) { mut v => v.row("row", ui.Box { align: .Center, h: .Fill, pad: ui.Insets.xy(INSET, 0.0) }) { mut v => chips(p, mut v, clip.EVENTS[..], event, { i => .TuneFor(i) }) } })
+    v.col("tunes", ui.Box { gap: 8.0, pad: ui.Insets { left: INSET, top: 2.0, right: INSET, bottom: 10.0 } }) { mut v =>
+        let tile = (room - 24.0) / 4.0
+        for line in 0..clip.TUNES.len() / 4 {
+            v.row_ix(line, ui.Box { h: .Fixed(TUNE_H), gap: 8.0 }) { mut v =>
+                for i in line * 4..line * 4 + 4 { tip = tip.or(resting(mut v, clip.TUNES[i], tile, .Tunes) { mut v => tune_tile(p, clip.TUNES[i], now == i.to_u32(), tile, .Tune(i.to_u32()), mut v) }) }
+            }
+        }
+        v.row("own", ui.Box { h: .Fixed(TUNE_H), gap: 8.0, align: .Center }) { mut v =>
+            let own = c.own_sounds[event]
+            let wide = tile * 2.0 + 8.0
+            let font = ui.Font.sized(13.0, ui.FACE_MEDIUM)
+            tip = tip.or(resting(mut v, "tile", wide, .OwnTune) { mut v => tune_tile(p, if own.len() > 0 { cut(mut v, own, font, wide - 24.0) } else { "Your own sound" }, now == clip.OWN_TUNE, wide, if own.len() > 0 { .Tune(clip.OWN_TUNE) } else { .PickSound }, mut v) })
+            tip = tip.or(tipped(mut v, "file", .OwnTune) { mut v => button(p, mut v, "pick", if own.len() > 0 { "Choose another file" } else { "Choose a file" }, .Glass, .PickSound) })
+        }
+    }
+    tip
+}
+
+priv fn tune_tile(p: Ink, label: str, on: bool, w: f32, move msg: Msg, mut v: ui.View<Msg>) {
+    v.stack("tune", ui.Box { w: .Fixed(w), h: .Fixed(TUNE_H) }) { mut v =>
+        if on { halo(p, mut v, w, TUNE_H, KEY_R); blood(p, mut v, "blood", w, TUNE_H, KEY_R, 0.0) }
+        let hit = v.style(ui.Style { font: ui.Font.sized(0.0, 0u8), ..if on { over_blood(p, KEY_R) } else { key_glass(p, KEY_R) } })
+        v.button_box("hit", label, .Fill, .Fill, hit, msg)
+        v.describe(if on { ui.SELECTED } else { 0u8 }, "")
+        v.row("face", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => v.decorative(); v.text("label", label, v.style(text_style(13.0, ui.FACE_MEDIUM, if on { p.on_accent } else { p.text }))) }
+    }
+}
+
+/// Gives the event that is being set this sound, and plays it.
+pub fn State.choose_tune(mut s: State, event: u64, n: u32) needs { win.Os, std.Unsafe, std.sys.Fs } {
+    if event >= s.settings.tunes.len() { return }
+    s.settings.tunes[event] = n
+    // Who picks a sound wants to hear it.
+    if event == clip.SCREENSHOT_EVENT { s.settings.screenshot_sound = true } else { s.settings.clip_sound = true }
+    s.settle_soon(.Some(event))
+    s.settle_now()
+    if !s.recorder.running { s.say("Chosen. It can be heard once Horny Clipper is recording.") }
+}
+
+/// Asks for a file, and has its sound made into one that can be played at a press.
+pub fn State.pick_sound(mut s: State, d: Desk) needs { win.Os, std.Unsafe } {
+    let path = win.pick_file(s.window, "Sounds", TUNE_KINDS)
+    if path.len() == 0 { return }
+    d.add(.Tune { event: s.tuning, path })
+    s.waiting += 1
+    s.say("Reading the sound")
+}
+
+/// Makes the user's file into the sound of an event, and gives its name.
+pub fn make_tune(event: u64, path: str) -> Done needs { win.Os, std.Unsafe, std.sys.Fs } {
+    try {
+        // A little more than it may last, as it may start with silence.
+        let (samples, rate) = win.read_sound(path, clip.LONGEST_TUNE + 5)?
+        let .Some(wav) = clip.wav_of(samples, rate) else { return .Unmade("There is no sound in this file") }
+        let to = win.sound_path(event)
+        std.sys.Fs.make_dir_all(win.folder_of(to))?
+        std.sys.Fs.write(to, wav)?
+        .Tuned { event, name: last_part(path) }
+    } catch {
+        win.Error { .. } => .Unmade("Windows cannot read sound from this file. Try a WAV or an MP3.")
+        std.sys.IoError { .. } => .Unmade("Could not save the sound")
+    }
+}

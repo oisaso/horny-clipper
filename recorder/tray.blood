@@ -1,0 +1,128 @@
+/// The notification-area icon and the hidden window that requests arrive at.
+namespace recorder
+
+/// Letting go of the left or right mouse button on the icon.
+pub const CLICK: u64 = 0x202
+pub const RIGHT_CLICK: u64 = 0x205
+
+/// The hidden window's procedure. It holds no state: what the shell sends directly is posted
+/// back to the message loop, which has the state.
+@c_fn("vein_window_proc")
+pub fn window_proc(hwnd: u64, msg: u32, w: u64, l: u64) -> u64 needs { win.Api } {
+    // Messages registered by name, such as the taskbar announcing that it restarted.
+    if msg >= 0xc000 { let _ = win.Api.post_message(hwnd, win.FROM_SHELL, msg.to_u64(), 0) }
+    // Windows is shutting down or the user is signing out.
+    if msg == 0x16 && w != 0 { let _ = win.Api.post_message(hwnd, win.ASK_QUIT, 0, 0) }
+    // The shell sends the icon's clicks straight here, past the message loop. Requests arrive here
+    // only while the menu is up, which has a loop of its own. Both close the menu and go in line.
+    let click = msg == win.FROM_TRAY && (l & 0xffff == CLICK || l & 0xffff == RIGHT_CLICK)
+    if click || msg >= win.ASK_CLIP && msg <= win.ASK_LAST {
+        let _ = win.Api.end_menu()
+        let _ = win.Api.post_message(hwnd, msg, w, l)
+        return 0
+    }
+    win.Api.def_window_proc(hwnd, msg, w, l)
+}
+
+pub shareable extern service Proc {
+    @c_symbol("vein_window_proc")
+    fn address() -> std.ffi.CFn<fn(u64, u32, u64, u64) -> u64>;
+}
+
+pub fn create_window() -> u64 needs { win.Os, std.Unsafe, Proc } {
+    let class = win.wide(win.RECORDER_CLASS)
+    // The class name must outlive the class.
+    let name = win.zalloc(64)
+    win.put_wide(name, win.RECORDER_CLASS, 32)
+    let instance = win.Api.module_handle(0)
+    let c = win.zalloc(win.SIZEOF_WNDCLASSEXW)
+    win.wr32(c, 0, win.SIZEOF_WNDCLASSEXW.to_u32())
+    win.wr64(c, win.WNDCLASSEXW_lpfnWndProc, Proc.address().raw())
+    win.wr64(c, win.WNDCLASSEXW_hInstance, instance)
+    win.wr64(c, win.WNDCLASSEXW_lpszClassName, name)
+    let _ = win.Api.register_class(c)
+    // WS_EX_TOOLWINDOW, so it never shows in Alt+Tab; it is never shown at all.
+    win.Api.create_window(0x80, class.view_of(), win.wide("Horny Clipper").view_of(), 0, 0, 0, 0, 0, 0, 0, instance, 0)
+}
+
+@derive(Copy) pub struct Tray { hwnd: u64, data: u64, good: u64, bad: u64, busy: u64 }
+
+/// What the icon shows: ready for clips, not working, or making a recording.
+@derive(Copy, Eq) pub enum Face { Ready, Failed, Recording }
+
+pub fn Tray.new(hwnd: u64) -> Tray needs { win.Os, std.Unsafe } {
+    let data = win.zalloc(win.SIZEOF_NOTIFYICONDATAW)
+    win.wr32(data, 0, win.SIZEOF_NOTIFYICONDATAW.to_u32())
+    win.wr64(data, 8, hwnd)
+    win.wr32(data, win.NOTIFYICONDATAW_uID, 1)
+    win.wr32(data, win.NOTIFYICONDATAW_uCallbackMessage, win.FROM_TRAY)
+    Tray { hwnd, data, good: icon(ICON), bad: icon(ICON_ERROR), busy: icon(ICON_RECORDING) }
+}
+
+priv fn icon(png: [u8]) -> u64 needs { win.Os } {
+    let size = win.Api.system_metric(49)
+    win.Api.icon_from_bytes(png, png.len().to_u32(), 1, 0x30000, size, size, 0)
+}
+
+/// Shows the icon with `tip`; `again` when the taskbar has forgotten it.
+pub fn Tray.show(t: Tray, tip: str, face: Face, again: bool) needs { win.Os, std.Unsafe } {
+    // NIF_MESSAGE | NIF_ICON | NIF_TIP
+    win.wr32(t.data, win.NOTIFYICONDATAW_uFlags, 7)
+    win.wr64(t.data, win.NOTIFYICONDATAW_hIcon, match face { .Ready => t.good, .Failed => t.bad, .Recording => t.busy })
+    win.put_wide(t.data + win.NOTIFYICONDATAW_szTip, tip, 127)
+    let _ = win.Api.notify_icon(if again { 0 } else { 1 }, t.data)
+}
+
+pub fn Tray.remove(t: Tray) needs { win.Os } { let _ = win.Api.notify_icon(2, t.data) }
+
+@derive(Copy, Eq) pub enum Choice { Nothing, Library, Clip { seconds: u32 }, Screenshot, Record, Folder, Quit }
+
+/// Shows the menu at the pointer and waits for a choice.
+pub fn Tray.menu(t: Tray, s: clip.Settings, recording: bool) -> Choice needs { win.Os } {
+    let menu = win.Api.create_menu()
+    let _ = win.Api.append_menu(menu, 0, 1, win.wide("Open Horny Clipper").view_of())
+    let _ = win.Api.append_menu(menu, 0, 2, win.wide("Open clips folder").view_of())
+    let _ = win.Api.append_menu(menu, 0x800, 0, [0u16])
+    for seconds in [10u32, 30, 60, 120] {
+        if seconds <= s.seconds { let _ = win.Api.append_menu(menu, 0, 100 + seconds.to_u64(), win.wide("Clip the last ${length(seconds)}${shortcut(s, seconds)}").view_of()) }
+    }
+    let _ = win.Api.append_menu(menu, 0, 3, win.wide("Take a screenshot${shortcut(s, 0)}").view_of())
+    let _ = win.Api.append_menu(menu, 0, 6, win.wide("${if recording { "Stop recording" } else { "Start recording" }}${record_shortcut(s)}").view_of())
+    let _ = win.Api.append_menu(menu, 0x800, 0, [0u16])
+    let _ = win.Api.append_menu(menu, 0, 4, win.wide("Quit Horny Clipper").view_of())
+    // What a left click does, in bold.
+    let _ = win.Api.menu_default(menu, 1, 0)
+    let at: [i32; 2] = [0, 0]
+    let _ = win.Api.cursor_pos(mut at)
+    // Without this the menu stays up when the user clicks elsewhere.
+    let _ = win.Api.set_foreground(t.hwnd)
+    // TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON
+    let picked = win.Api.track_menu(menu, 0x182, at[0], at[1], 0, t.hwnd, 0)
+    let _ = win.Api.destroy_menu(menu)
+    // Windows' own advice: lets the next click open the menu again at once.
+    let _ = win.Api.post_message(t.hwnd, 0, 0, 0)
+    match picked {
+        1 => .Library
+        2 => .Folder
+        3 => .Screenshot
+        4 => .Quit
+        6 => .Record
+        n if n > 100 => .Clip((n - 100).to_u32())
+        _ => .Nothing
+    }
+}
+
+/// The hotkey that does the same, for the right of the menu.
+priv fn shortcut(s: clip.Settings, seconds: u32) -> str {
+    for h in s.hotkeys { if h.seconds == seconds && h.key != 0 && h.saves() { return "\t${h.name()}" } }
+    ""
+}
+
+priv fn record_shortcut(s: clip.Settings) -> str {
+    for h in s.hotkeys { if h.record && h.key != 0 { return "\t${h.name()}" } }
+    ""
+}
+
+pub fn length(seconds: u32) -> str {
+    if seconds == 60 { "minute" } else if seconds % 60 == 0 { "${seconds / 60} minutes" } else { "${seconds} seconds" }
+}

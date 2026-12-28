@@ -1,0 +1,42 @@
+/// Hears the hotkeys. Windows' own hotkeys take a key away from every other program, so this listens to
+/// the keyboard beside them instead: games and chats get each key as if nothing listened. Keys that are
+/// no hotkey are forgotten at once.
+namespace recorder
+
+/// What Windows sends for each key that goes down, repeats or comes up.
+pub const RAW_INPUT: u32 = 0xff
+/// RAWINPUTHEADER, and with RAWKEYBOARD after it.
+priv const HEADER: u32 = 24
+priv const KEYBOARD: u32 = 40
+/// Where the size is kept in `at`, after what is read.
+priv const SIZE_AT: u64 = 64
+
+pub struct Keys { priv at: u64, priv held: clip.Held, pub paused: bool = false }
+
+/// Starts to listen, also while other windows have the keyboard.
+pub fn Keys.listen(hwnd: u64) -> Keys needs { win.Os, std.Unsafe } {
+    let at = win.zalloc(SIZE_AT + 8)
+    // RAWINPUTDEVICE: generic desktop, keyboard, RIDEV_INPUTSINK.
+    win.wr32(at, 0, 6 << 16 | 1)
+    win.wr32(at, 4, 0x100)
+    win.wr64(at, 8, hwnd)
+    let _ = win.Api.raw_devices(at, 1, 16)
+    Keys { at, held: clip.Held.new() }
+}
+
+/// The hotkey that this message presses, if it does.
+pub fn Keys.hear(mut k: Keys, input: u64, all: () -> Vec<clip.Hotkey>) -> Option<clip.Hotkey> needs { win.Os, std.Unsafe } {
+    win.wr32(k.at, SIZE_AT, KEYBOARD)
+    // RID_INPUT; type 1 is a keyboard.
+    let n = win.Api.raw_input(input, 0x1000_0003, k.at, k.at + SIZE_AT, HEADER)
+    if n != KEYBOARD || win.rd32(k.at, 0) != 1 { return .None }
+    let up = win.rd32(k.at, 24) >> 16 & 1 == 1
+    let key = win.rd32(k.at, 28) >> 16
+    if up { k.held.up(key); return .None }
+    // Noted while paused too: the key just chosen is still held down when that ends.
+    if !k.held.down(key, win.now()) || k.paused || clip.is_modifier(key) { return .None }
+    let with = down(0x12, clip.ALT) | down(0x11, clip.CTRL) | down(0x10, clip.SHIFT) | down(0x5b, clip.WIN) | down(0x5c, clip.WIN)
+    clip.pressed(all(), key, with)
+}
+
+priv fn down(key: i32, bit: u32) -> u32 needs { win.Os } { if win.Api.key_now(key) < 0 { bit } else { 0 } }
