@@ -4,7 +4,7 @@ namespace recorder
 
 /// How often to look at which window is in use.
 priv const LOOK: i64 = clip.SECOND / 4
-/// How long copying a display may give nothing before the game is recorded by its window.
+/// How long copying a display may give nothing before the game is recorded like the desktop.
 priv const STUBBORN: i64 = 5 * clip.SECOND
 /// A picture that has not changed is repeated this often, so clips can start anywhere.
 priv const REPEAT: i64 = clip.SECOND / 2
@@ -87,12 +87,14 @@ priv fn record(s: Shared) needs { win.Os, std.Unsafe } fails { win.Error } {
     let chooser = Chooser { display: win.primary_monitor() }
     let input: Option<Input> = .None
     let current: Option<win.Target> = .None
-    // A game whose window gives no pictures (old exclusive full screen) is recorded by display.
-    let blank: u64 = 0
-    // A game whose display cannot be copied while it fills it is recorded by window.
+    // A game whose display cannot be copied while it fills it is recorded like the desktop.
     let flat: u64 = 0
     // Since when copying the display has given nothing, or 0.
     let refused: i64 = 0
+    // Whether the window in front is a game, and whose clips these are.
+    let plays = false
+    let game: u64 = 0
+    let named = ""
     let looked: i64 = 0
     let seen = win.Seen { hwnd: 0, monitor: 0 }
     let examined: i64 = 0
@@ -110,7 +112,7 @@ priv fn record(s: Shared) needs { win.Os, std.Unsafe } fails { win.Error } {
             if blurs {
                 if std.mem.take(mut input) is .Some(open) {
                     let i = move open
-                    let trouble = fetch(mut i, mut blur, now - behind - open_for - step, chooser.game.is_some())
+                    let trouble = fetch(mut i, mut blur, now - behind - open_for - step, plays)
                     if trouble && gpu.lost() { i.close(); fail win.Error { what: "keep using the graphics card, which was reset", hr: 0x887a_0005u32 } }
                     input = .Some(move i)
                 }
@@ -139,7 +141,18 @@ priv fn record(s: Shared) needs { win.Os, std.Unsafe } fails { win.Error } {
                 let there = if chooser.game is .Some(g) { win.Api.is_window(g.hwnd) != 0 && win.Api.is_iconic(g.hwnd) == 0 } else { false }
                 let fixed = if settings.display == 0 { 0 } else { win.monitor_number(gpu, settings.display) }
                 if front != 0 { chooser.update(at, seen, there, fixed) }
-                let want = chooser.capture(seen, front, blank, flat)
+                let want = chooser.capture(seen, front, flat)
+                plays = chooser.plays(front)
+                let (hwnd, name) = if chooser.game is .Some(g) { (g.hwnd, g.name.clone()) } else { (0u64, "Desktop") }
+                if hwnd != game || name != named {
+                    s.page.set_text(.Source, name)
+                    s.page.set(.Game, if hwnd != 0 { 1 } else { 0 })
+                    let pid: u32 = 0
+                    if hwnd != 0 { let _ = win.Api.window_process(hwnd, mut pid) }
+                    s.control.with { mut c => c.source = name.clone(); c.game = pid }
+                    game = hwnd
+                    named = name
+                }
                 let ended = false
                 if input is .Some(i) {
                     ended = i.source.ended
@@ -149,13 +162,8 @@ priv fn record(s: Shared) needs { win.Os, std.Unsafe } fails { win.Error } {
                     if std.mem.take(mut input) is .Some(old) { old.close() }
                     current = .Some(want)
                     if std.mem.take(mut blur) is .Some(open) { let b = move open; b.forget(); blur = .Some(move b) }
-                    let name = if chooser.game is .Some(g) { g.name.clone() } else { "Desktop" }
-                    s.page.set_text(.Source, name)
-                    s.page.set(.Game, if chooser.game.is_some() { 1 } else { 0 })
-                    let pid: u32 = 0
-                    if chooser.game is .Some(g) { let _ = win.Api.window_process(g.hwnd, mut pid) }
-                    s.control.with { mut c => c.target = if want is .Screen { hwnd, .. } { .Window(hwnd) } else { want }; c.source = name.clone(); c.game = pid }
-                    // A window can vanish between being seen and being captured: try again soon.
+                    s.control.with { mut c => c.target = .Display(chooser.display) }
+                    // A display can go away between being seen and being captured: try again soon.
                     input = try { .Some(Input { source: win.Source.open(gpu, want, if blurs { CAPTURED } else { plan.fps }, true)?, opened: at }) } catch { win.Error { .. } => .None }
                     // Windows refuses for a moment while a game starts or the display changes.
                     if want is .Screen { hwnd, .. } {
@@ -192,10 +200,9 @@ priv fn record(s: Shared) needs { win.Os, std.Unsafe } fails { win.Error } {
                     } catch { win.Error { .. } => true }
                     f.close()
                     if trouble && gpu.lost() { i.close(); fail win.Error { what: "keep using the graphics card, which was reset", hr: 0x887a_0005u32 } }
-                } else if i.pictures == 0 {
-                    let waited = at - i.opened
-                    if current is .Some(.Window(hwnd)) { if waited > 2 * clip.SECOND { blank = hwnd; current = .None } }
-                    if current is .Some(.Screen { hwnd, .. }) { if waited > STUBBORN { flat = hwnd; current = .None } }
+                } else if i.pictures == 0 && at - i.opened > STUBBORN {
+                    if current is .Some(.Screen { hwnd, .. }) { flat = hwnd }
+                    current = .None
                 }
                 input = .Some(move i)
             }
@@ -205,7 +212,7 @@ priv fn record(s: Shared) needs { win.Os, std.Unsafe } fails { win.Error } {
             let shown = at - behind
             if std.mem.take(mut blur) is .Some(open) {
                 let b = move open
-                let trouble = try { if shown > start && b.draw(shown - (if chooser.game.is_some() { open_for } else { 0 }), shown, step, encoder.next())? { drawn = true }; false } catch { win.Error { .. } => true }
+                let trouble = try { if shown > start && b.draw(shown - (if plays { open_for } else { 0 }), shown, step, encoder.next())? { drawn = true }; false } catch { win.Error { .. } => true }
                 blur = .Some(move b)
                 if trouble && gpu.lost() { fail win.Error { what: "keep using the graphics card, which was reset", hr: 0x887a_0005u32 } }
             }

@@ -57,7 +57,6 @@ pub const IDXGIDevice_GetAdapter: u64 = 7
 pub const IDXGIDevice_SetGPUThreadPriority: u64 = 10
 pub const IGraphicsCaptureItem_get_Size: u64 = 7
 pub const IGraphicsCaptureItem_get_DisplayName: u64 = 6
-pub const IGraphicsCaptureItemInterop_CreateForWindow: u64 = 3
 pub const IGraphicsCaptureItemInterop_CreateForMonitor: u64 = 4
 pub const IFramePoolStatics2_CreateFreeThreaded: u64 = 6
 pub const IFramePool_TryGetNextFrame: u64 = 7

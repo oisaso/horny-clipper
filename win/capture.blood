@@ -1,10 +1,10 @@
-/// Pictures of a window or a display, straight from the compositor: Windows Graphics Capture, or desktop
+/// Pictures of a display, straight from the compositor: Windows Graphics Capture, or desktop
 /// duplication for `Screen`.
 namespace win
 
 @derive(Copy, Eq)
 pub enum Target {
-    Window { hwnd: u64 }, Display { monitor: u64 }
+    Display { monitor: u64 }
     /// The display that `hwnd` fills. While Windows Graphics Capture runs, Windows draws the pointer itself,
     /// and in a game with the whole display to itself that is never seen. Duplication leaves the pointer alone.
     Screen { hwnd: u64, monitor: u64 }
@@ -33,12 +33,11 @@ pub fn Source.open(gpu: Gpu, target: Target, fps: u32, cursor: bool) -> Source n
     let interop = factory("Windows.Graphics.Capture.GraphicsCaptureItem", IID_ICaptureItemInterop)?
     let item: u64 = 0
     let hr = match target {
-        .Window(h) => Call.guid_out2(method(interop, IGraphicsCaptureItemInterop_CreateForWindow), interop, h, [IID_ICaptureItem], mut item)
         .Display(m) => Call.guid_out2(method(interop, IGraphicsCaptureItemInterop_CreateForMonitor), interop, m, [IID_ICaptureItem], mut item)
         .Screen { .. } => -1
     }
     release(interop)
-    ok(hr, "capture this window or display")?
+    ok(hr, "capture this display")?
     let out = zalloc(64)
     let _ = Call.i1(method(item, IGraphicsCaptureItem_get_Size), item, out)
     let w = std.num.max(rd32(out, 0), 2)

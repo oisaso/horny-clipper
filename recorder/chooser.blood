@@ -1,8 +1,8 @@
-/// Decides what to record. A game wins for as long as it can be seen; otherwise it is the display
-/// in use. Nobody has to switch modes.
+/// Decides which display to record, and whose clips they are. It is always a whole display and never one
+/// window: Windows can hang for good while it captures a window that closes. Nobody has to switch modes.
 namespace recorder
 
-/// How long something else must cover a game before the desktop is recorded instead.
+/// How long something else must cover a game before the clips are the desktop's instead.
 priv const AWAY: i64 = 15 * clip.SECOND
 /// How long another display must be in use before recording moves to it.
 priv const SETTLE: i64 = 2 * clip.SECOND
@@ -24,7 +24,8 @@ pub fn Chooser.update(mut c: Chooser, now: i64, seen: win.Seen, game_there: bool
     if seen.game is .Some(name) {
         c.game = .Some(Game { hwnd: seen.hwnd, monitor: seen.monitor, name: name.clone() })
         c.away = 0
-        c.settle(now, seen.monitor, fixed)
+        c.other = 0
+        c.display = if fixed != 0 { fixed } else { seen.monitor }
         return
     }
     if !game_there { c.game = .None; c.away = 0 }
@@ -35,82 +36,77 @@ pub fn Chooser.update(mut c: Chooser, now: i64, seen: win.Seen, game_there: bool
 
 priv fn Chooser.settle(mut c: Chooser, now: i64, monitor: u64, fixed: u64) {
     if fixed != 0 { c.display = fixed; return }
-    if monitor == 0 || monitor == c.display { c.other = 0; return }
+    // The display of a game stays, whatever is typed on another one.
+    if monitor == 0 || monitor == c.display || c.game.is_some() { c.other = 0; return }
     if monitor != c.other { c.other = monitor; c.since = now; return }
     if now - c.since >= SETTLE { c.display = monitor; c.other = 0 }
 }
 
-pub fn Chooser.target(c: Chooser) -> win.Target {
-    if c.game is .Some(g) { .Window(g.hwnd) } else { .Display(c.display) }
+/// How to capture the display while `seen` is in front. `flat` is a game whose display cannot be copied. A game
+/// that fills its display is copied from there, because the other way hides its pointer from the player.
+pub fn Chooser.capture(c: Chooser, seen: win.Seen, front: u64, flat: u64) -> win.Target {
+    if c.plays(front) && seen.alone && seen.hwnd == front && seen.monitor == c.display && front != flat { .Screen { hwnd: front, monitor: c.display } } else { .Display(c.display) }
 }
 
-/// What to capture while `seen` is in front. `blank` is a game whose window gives no pictures, and `flat` one
-/// whose display cannot be copied. A game that fills its display is copied from there, whatever it is made
-/// with, because the other ways hide its pointer from the player.
-pub fn Chooser.capture(c: Chooser, seen: win.Seen, front: u64, blank: u64, flat: u64) -> win.Target {
-    if c.game is .Some(g) {
-        if seen.alone && seen.hwnd == g.hwnd && front == g.hwnd && g.hwnd != flat { return .Screen { hwnd: g.hwnd, monitor: g.monitor } }
-        if g.hwnd == blank { return .Display(g.monitor) }
-    }
-    c.target()
-}
+/// Whether the window in front is the game.
+pub fn Chooser.plays(c: Chooser, front: u64) -> bool { if c.game is .Some(g) { g.hwnd == front } else { false } }
 
 priv fn window(hwnd: u64, monitor: u64) -> win.Seen { win.Seen { hwnd, monitor } }
 
-test "a game takes over at once and survives a glance at another display" {
-    let c = Chooser { display: 1 }
-    c.update(0, window(10, 1), true, 0)
-    assert c.target() == .Display(1)
-    c.update(1, win.Seen { hwnd: 20, monitor: 1, game: .Some("DOOM") }, true, 0)
-    assert c.target() == .Window(20)
-    // Typing in a chat on the second display for minutes changes nothing.
+priv fn doom(alone: bool) -> win.Seen { win.Seen { hwnd: 20, monitor: 1, game: .Some("DOOM"), alone } }
+
+test "a game brings its display at once, and typing on another one changes nothing" {
+    let c = Chooser { display: 2 }
+    c.update(1, doom(false), true, 0)
+    assert c.display == 1 && c.game.is_some()
     c.update(2, window(30, 2), true, 0)
     c.update(300 * clip.SECOND, window(30, 2), true, 0)
-    assert c.target() == .Window(20)
+    assert c.display == 1 && c.game.is_some()
+    // Closed: the clips are the desktop's, and the recording goes on.
+    c.update(301 * clip.SECOND, window(30, 1), false, 0)
+    assert c.game.is_none() && c.capture(window(30, 1), 30, 0) == .Display(1)
 }
 
-test "any game that fills its display is copied from there, so that its pointer stays" {
+test "only the display is ever captured, and copied while a game fills it" {
     let c = Chooser { display: 1 }
-    let game = win.Seen { hwnd: 20, monitor: 1, game: .Some("Deadlock"), alone: true }
-    c.update(0, game, true, 0)
-    assert c.capture(game, 20, 0, 0) == .Screen { hwnd: 20, monitor: 1 }
-    // Its window giving nothing while something else was in front does not matter once it is back.
-    assert c.capture(game, 20, 20, 0) == .Screen { hwnd: 20, monitor: 1 }
-    assert c.capture(game, 20, 0, 20) == .Window(20)
-    assert c.capture(game, 20, 20, 20) == .Display(1)
-    let chat = window(30, 1)
-    assert c.capture(chat, 30, 0, 0) == .Window(20)
-    let small = win.Seen { hwnd: 20, monitor: 1, game: .Some("Deadlock") }
-    assert c.capture(small, 20, 0, 0) == .Window(20)
+    c.update(0, doom(true), true, 0)
+    assert c.capture(doom(true), 20, 0) == .Screen { hwnd: 20, monitor: 1 }
+    assert c.capture(doom(true), 20, 20) == .Display(1)
+    assert c.capture(doom(false), 20, 0) == .Display(1)
+    assert c.capture(window(30, 1), 30, 0) == .Display(1)
+    // No window is in front for a moment when a game closes.
+    assert c.capture(doom(true), 0, 0) == .Display(1)
+    // Another display was chosen in the settings.
+    c.update(1, doom(true), true, 2)
+    assert c.capture(doom(true), 20, 0) == .Display(2)
     // Something on the desktop that fills it is no game.
     let d = Chooser { display: 1 }
     let film = win.Seen { hwnd: 40, monitor: 1, alone: true }
     d.update(0, film, true, 0)
-    assert d.capture(film, 40, 0, 0) == .Display(1)
+    assert d.capture(film, 40, 0) == .Display(1)
 }
 
-test "the desktop comes back when the game is covered for a while, minimized or closed" {
+test "the clips are the desktop's when the game is covered for a while, minimized or closed" {
     let c = Chooser { display: 1 }
-    let doom = win.Seen { hwnd: 20, monitor: 1, game: .Some("DOOM") }
-    c.update(1, doom, true, 0)
+    c.update(1, doom(true), true, 0)
     c.update(2, window(10, 1), true, 0)
     c.update(10 * clip.SECOND, window(10, 1), true, 0)
-    assert c.target() == .Window(20)
+    assert c.game.is_some() && !c.plays(10)
     c.update(16 * clip.SECOND, window(10, 1), true, 0)
-    assert c.target() == .Display(1)
-    c.update(17 * clip.SECOND, doom, true, 0)
-    assert c.target() == .Window(20)
+    assert c.game.is_none()
+    c.update(17 * clip.SECOND, doom(true), true, 0)
+    assert c.plays(20)
     c.update(18 * clip.SECOND, window(10, 1), false, 0)
-    assert c.target() == .Display(1)
+    assert c.game.is_none()
 }
 
 test "the desktop follows the display in use unless one is chosen" {
     let c = Chooser { display: 1 }
     c.update(0, window(10, 2), true, 0)
     c.update(clip.SECOND, window(10, 2), true, 0)
-    assert c.target() == .Display(1)
+    assert c.display == 1
     c.update(3 * clip.SECOND, window(10, 2), true, 0)
-    assert c.target() == .Display(2)
+    assert c.display == 2
     c.update(4 * clip.SECOND, window(10, 2), true, 1)
-    assert c.target() == .Display(1)
+    assert c.display == 1
 }

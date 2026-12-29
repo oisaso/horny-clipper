@@ -52,7 +52,7 @@ int main(void){
   SLOT(IDXGIFactory1,EnumAdapters1);SLOT(IDXGIAdapter,EnumOutputs);SLOT(IDXGIAdapter1,GetDesc1);SLOT(IDXGIOutput,GetDesc);SLOT(IDXGIOutput1,DuplicateOutput);SLOT(IDXGIOutputDuplication,AcquireNextFrame);SLOT(IDXGIOutputDuplication,ReleaseFrame);SLOT(IDXGIDevice,GetAdapter);SLOT(IDXGIDevice,SetGPUThreadPriority);
   SLOTX(IGraphicsCaptureItem,CAP(IGraphicsCaptureItem),get_Size);
   SLOTX(IGraphicsCaptureItem,CAP(IGraphicsCaptureItem),get_DisplayName);
-  puts("pub const IGraphicsCaptureItemInterop_CreateForWindow: u64 = 3\npub const IGraphicsCaptureItemInterop_CreateForMonitor: u64 = 4"); // the C view of this header omits IUnknown
+  puts("pub const IGraphicsCaptureItemInterop_CreateForMonitor: u64 = 4"); // the C view of this header omits IUnknown
   SLOTX(IFramePoolStatics2,CAP(IDirect3D11CaptureFramePoolStatics2),CreateFreeThreaded);
   SLOTX(IFramePool,CAP(IDirect3D11CaptureFramePool),TryGetNextFrame);SLOTX(IFramePool,CAP(IDirect3D11CaptureFramePool),CreateCaptureSession);SLOTX(IFramePool,CAP(IDirect3D11CaptureFramePool),Recreate);
   SLOTX(ICaptureFrame,CAP(IDirect3D11CaptureFrame),get_Surface);SLOTX(ICaptureFrame,CAP(IDirect3D11CaptureFrame),get_SystemRelativeTime);SLOTX(ICaptureFrame,CAP(IDirect3D11CaptureFrame),get_ContentSize);
