@@ -17,6 +17,8 @@ pub struct Control {
     /// Recordings that are not finished on the disk, oldest first. Only the last may have no end yet.
     pub reels: Vec<Reel> = []
     pub target: win.Target
+    /// The recording has ended and let go of the graphics card.
+    pub filmed: bool = false
     /// The game's name, or `Desktop`.
     pub source: str = "Desktop"
     /// The device the recording uses while there is one.

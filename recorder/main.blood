@@ -121,13 +121,15 @@ priv fn run(show_library: bool) -> u8 needs { win.Os, win.Opened, Proc, std.Unsa
         let _ = win.Api.set_event(s.wake)
         let _ = win.Api.set_event(s.tape_wake)
         wake_marks(s)
-        video.join_ok()
         sound.join_ok()
         save.join_ok()
         marks.join_ok()
         tape.join_ok()
-        // Everything is saved. A server may take its time to answer, and nobody waits for that.
+        // Everything is saved. A server may take its time to answer, and nobody waits for that. Windows can hang
+        // while it captures, so the recording gets a moment to end and no more.
+        for _ in 0..150 { if s.control.with({ mut c => c.filmed }) { break }; win.Api.sleep(20) }
         win.Api.exit_process(0)
+        video.join_ok()
         online.join_ok()
     }
     let Shared { control, ring, .. } = move s
