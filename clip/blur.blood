@@ -140,6 +140,46 @@ pub fn moment(times: [i64], at: i64, last: i64, step: i64) -> Option<u64> {
     due
 }
 
+/// How much later than `at` to look, so that the shutter opens around a picture that was captured. Halfway between two
+/// everything is made up, and a cut or a quick turn is torn. `off` is what it was the last time: it stays that way
+/// while no picture is near, so that the time between two looks stays even.
+pub fn lock(times: [i64], at: i64, off: i64, step: i64) -> i64 {
+    let out = off
+    let least = step / 2
+    let n = times.len()
+    for i in 0..n {
+        // Where many come, one is always near, and going from one to another would be uneven.
+        if i > 0 && times[i] - times[i - 1] < step * 3 / 4 || i + 1 < n && times[i + 1] - times[i] < step * 3 / 4 { continue }
+        let d = times[i] - at - off
+        let far = if d < 0 { 0 - d } else { d }
+        if far <= least { least = far; out = times[i] - at }
+    }
+    // The screen and the clip are never quite as fast: now and then it goes on with the picture before or after.
+    if out > step * 3 / 5 { out - step } else if out < 0 - step * 3 / 5 { out + step } else { out }
+}
+
+test "the shutter opens around the pictures of the screen" {
+    let step: i64 = 166_666
+    // A screen a little slower than the clip and half a step beside it, that shows some pictures twice.
+    let times: Vec<i64> = [80_000 + i * 166_900 for i in 0..2000i64 if i % 7 != 3]
+    let off: i64 = 0
+    let jumps: u64 = 0
+    for k in 10..1900i64 {
+        let was = off
+        let near_ = [t for t in times if t > (k - 3) * step && t < (k + 3) * step]
+        off = lock(near_.view_of(), k * step, off, step)
+        assert off <= step * 3 / 5 && off >= 0 - step * 3 / 5
+        let beside = (k * step + off - 80_000) % 166_900
+        // The very first one may be missing.
+        assert k < 12 || beside < 1200 || beside > 165_700
+        if off - was > step / 2 || was - off > step / 2 { jumps += 1 }
+    }
+    assert jumps <= 3
+    // Twice as many as the clip needs: left as it is.
+    let many: Vec<i64> = [i * step / 2 for i in 0..20i64]
+    assert lock(many.view_of(), 5 * step + 30_000, 0, step) == 0 && lock([], 0, 7, step) == 7
+}
+
 /// How many of the oldest pictures nothing after `start` needs any more.
 pub fn stale(times: [i64], start: i64) -> u64 {
     let n: u64 = 0

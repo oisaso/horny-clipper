@@ -102,6 +102,8 @@ priv fn record(s: Shared) needs { win.Os, std.Unsafe } fails { win.Error } {
     let drawn = false
     let last: Option<u64> = .None
     let sent: i64 = 0
+    // How much later the shutter opens than the clip's own time says.
+    let off: i64 = 0
     let tick: i64 = 0
     let frames: u64 = 0
     let done: Vec<win.Packet> = []
@@ -113,7 +115,7 @@ priv fn record(s: Shared) needs { win.Os, std.Unsafe } fails { win.Error } {
             if blurs {
                 if std.mem.take(mut input) is .Some(open) {
                     let i = move open
-                    let trouble = fetch(mut i, mut blur, now - behind - open_for - step, plays)
+                    let trouble = fetch(mut i, mut blur, now - behind - open_for - 2 * step, plays)
                     if trouble && gpu.lost() { i.close(); fail win.Error { what: "keep using the graphics card, which was reset", hr: 0x887a_0005u32 } }
                     input = .Some(move i)
                 }
@@ -213,7 +215,9 @@ priv fn record(s: Shared) needs { win.Os, std.Unsafe } fails { win.Error } {
             let shown = at - behind
             if std.mem.take(mut blur) is .Some(open) {
                 let b = move open
-                let trouble = try { if shown > start && b.draw(shown - (if plays { open_for } else { 0 }), shown, step, encoder.next())? { drawn = true }; false } catch { win.Error { .. } => true }
+                if plays { off = b.lock(shown - open_for / 2, off, step) }
+                let (opens, shuts) = if plays { (shown - open_for + off, shown + off) } else { (shown, shown) }
+                let trouble = try { if shown > start && b.draw(opens, shuts, step, encoder.next())? { drawn = true }; false } catch { win.Error { .. } => true }
                 blur = .Some(move b)
                 if trouble && gpu.lost() { fail win.Error { what: "keep using the graphics card, which was reset", hr: 0x887a_0005u32 } }
             }

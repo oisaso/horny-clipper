@@ -400,10 +400,11 @@ float4 blend(Spot s) : SV_Target {
     float2 cam = turned(T4.Load(int3(0, 0, 0)).xyz, s.uv);
     float2 v = settled(s.uv, T2.SampleLevel(Soft, s.uv, 0).xy, cam);
     float4 over = T3.SampleLevel(Soft, s.uv, 0);
-    // Not a movement but another picture, as when a menu opens: the older one until the newer is there.
+    // Not a movement but another picture, as when a menu opens or a scene ends: the nearer of the two, never both.
+    bool older = from + to < 1;
     float other = smoothstep(0.55, 0.70, over.a);
-    float3 before = linear_(T0.Load(int3(s.at.xy, 0)).rgb);
-    if (other > 0.99) return float4(before, 1) * Part.z;
+    float3 whole_ = linear_(older ? T0.Load(int3(s.at.xy, 0)).rgb : here.rgb);
+    if (other > 0.99) return float4(whole_, 1) * Part.z;
     // What passes is in front only of what goes with the camera.
     bool two = over.z > 3 && length(over.xy - v) > 2 + 0.15 * length(v) && length(v - cam) < 2 + 0.2 * length(cam);
     // Most of what is near something that passes never has it in front.
@@ -419,7 +420,6 @@ float4 blend(Spot s) : SV_Target {
     float lost = 0, miss = 0;
     [unroll] for (int y = -1; y <= 1; y++) [unroll] for (int x = -1; x <= 1; x++) miss += T2.SampleLevel(Soft, s.uv + float2(x, y) * 6 * Size.zw, 0).z / 9;
     lost = calmly * smoothstep(0.015, 0.04, miss);
-    bool older = from + to < 1;
     float2 lone = v;
     lone *= min(1, 200 / max(length(lone), 0.01));
     float far = max(length(v), two ? length(over.xy) : 0) * (to - from);
@@ -473,7 +473,7 @@ float4 blend(Spot s) : SV_Target {
         }
         sum += float4(now.rgb / max(now.a, 1e-6), 1) * (min(now.a, 0.5) + 0.002);
     }
-    return float4(lerp(lerp(sum.rgb / max(sum.a, 1e-5), streak, lost), before, other), 1) * Part.z;
+    return float4(lerp(lerp(sum.rgb / max(sum.a, 1e-5), streak, lost), whole_, other), 1) * Part.z;
 }
 
 // Blur has no fine detail along the way things went. Where nothing fitted (T1), and so what was made up is torn,

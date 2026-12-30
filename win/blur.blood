@@ -333,6 +333,9 @@ priv fn Blur.times(b: Blur) -> Vec<i64> {
     out
 }
 
+/// `clip.lock` for the pictures there are.
+pub fn Blur.lock(b: Blur, at: i64, off: i64, step: i64) -> i64 { clip.lock(b.times().view_of(), at, off, step) }
+
 priv fn Blur.drop_old(mut b: Blur, needed: i64) {
     let n = clip.stale(b.times().view_of(), needed)
     for i in 0..n { b.free.push(b.kept[i]) }
