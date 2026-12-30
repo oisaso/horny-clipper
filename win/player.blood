@@ -71,12 +71,20 @@ pub fn Player.open(path: str, w: u32, h: u32) -> Player needs { Os, std.Unsafe, 
 /// `DXGI_FORMAT_R8G8B8A8_UNORM`: the order the window wants, so that no picture has to be turned around.
 priv const FORMAT_RGBA: u32 = 28
 /// How many pictures can be on their way from the graphics card.
-priv const AHEAD: u64 = 4
+priv const AHEAD: u64 = 8
 /// Where `scratch` says which of them is the oldest, and how many there are.
 priv const FIRST: u64 = 32
 priv const ASKED: u64 = 40
 /// Where it says that the picture on show is wanted once more.
 priv const AGAIN: u64 = 48
+/// Where it says for how many more pictures the graphics card counts as busy.
+priv const BUSY_FOR: u64 = 56
+
+/// How many pictures may wait before one is left out. A card that is busy with a game hands over several at once and
+/// then none for a while, so they are kept for that while. Otherwise few, so that they stay with the sound.
+priv fn most_waiting(busy_for: u64) -> u64 { if busy_for > 0 { AHEAD - 2 } else { 2 } }
+
+test "more pictures wait while the graphics card is busy" { assert most_waiting(0) == 2 && most_waiting(1) > 2 && most_waiting(1) < AHEAD }
 
 priv fn Player.asked(p: Player) -> u64 needs { Os, std.Unsafe } { rd64(p.scratch, ASKED) }
 
@@ -85,8 +93,8 @@ priv fn Player.asked(p: Player) -> u64 needs { Os, std.Unsafe } { rd64(p.scratch
 pub fn Player.picture(p: Player, mut pixels: Vec<u8>, wait: bool) -> bool needs { Os, std.Unsafe } {
     if p.asked() < AHEAD { p.ask() }
     let got = false
-    // They come unevenly: two at once are shown one after the other. Only when more wait is one left out.
-    while p.asked() > 0 && (wait || !got || p.asked() > 2) { if p.fetch(mut pixels, wait) { got = true } else { break } }
+    // They come unevenly: two at once are shown one after the other. Only when too many wait is one left out.
+    while p.asked() > 0 && (wait || !got || p.asked() > most_waiting(rd64(p.scratch, BUSY_FOR))) { if p.fetch(mut pixels, wait) { got = true } else { break } }
     got
 }
 
@@ -135,7 +143,12 @@ priv fn Player.fetch(p: Player, mut pixels: Vec<u8>, wait: bool) -> bool needs {
     let first = rd64(s, FIRST)
     let from_there = p.staging[first]
     let hr = Call.i5(method(c, ID3D11DeviceContext_Map), c, from_there, 0, 1, if wait { 0 } else { MAP_DO_NOT_WAIT }, s + 16)
-    if hr == STILL_DRAWING { return false }
+    if hr == STILL_DRAWING {
+        // One that was only just asked for is never there yet.
+        if p.asked() > 1 { wr64(s, BUSY_FOR, 60) }
+        return false
+    }
+    if rd64(s, BUSY_FOR) > 0 { wr64(s, BUSY_FOR, rd64(s, BUSY_FOR) - 1) }
     wr64(s, FIRST, (first + 1) % AHEAD)
     wr64(s, ASKED, p.asked() - 1)
     if hr < 0 { return false }
