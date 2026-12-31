@@ -21,11 +21,12 @@
 
 You can change every hotkey in Settings, and your games still get the keys. It updates itself while no game is running and nobody is at the computer.
 
-## Watch, trim and send
+## Watch, edit and send
 
 <img src="assets/player.png" width="100%" alt="An open clip with its trim handles, motion blur and Copy link">
 
 - **Trim** with the two handles and watch in full screen.
+- **Edit** cuts parts out of the middle or takes the sound away, and saves a new clip at the same quality.
 - **Motion blur** while you record, or added later. It always starts from the original clip, so you can change the strength as often as you like.
 - **Copy link** uploads one clip, up to 200 MB, and puts its link on your clipboard.
 - **Find anything** by game, day, name, length or size, and star your favorites.

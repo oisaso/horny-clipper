@@ -149,6 +149,8 @@ test "a clip is drawn, also while it is trimmed" {
     drawn(s, "clip")
     s.with_open { mut o => o.from = 2.0; o.to = 9.5 }
     drawn(s, "trimmed")
+    s.with_open { mut o => o.editing = true; o.gone = [Gap { from: 3.0, to: 5.0 }]; o.cutting = .Some(6.0); o.at = 7.0 }
+    drawn(s, "edited")
     s.full = true
     drawn(s, "full screen")
     s.bars = false

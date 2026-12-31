@@ -2,9 +2,67 @@
 /// after leaving it or closing the window.
 namespace library
 
-/// The part of a clip that was chosen, in seconds.
+/// A part that is left out, in seconds.
+@derive(std.Json, Copy, Eq)
+pub struct Gap { pub from: f64, pub to: f64 }
+
+/// What was chosen of a clip, in seconds: from where to where, what is left out between, and whether without sound.
 @derive(std.Json, Eq)
-pub struct Cut { pub path: str, pub from: f64, pub to: f64 }
+pub struct Cut { pub path: str, pub from: f64, pub to: f64, pub gone: Vec<Gap> = [], pub silent: bool = false }
+
+/// The parts that are kept, in order.
+pub fn Cut.kept(c: Cut) -> Vec<(f64, f64)> {
+    let left: Vec<(f64, f64)> = [(c.from, c.to)]
+    for g in c.gone {
+        let next: Vec<(f64, f64)> = []
+        for (a, b) in left {
+            if g.to <= a || g.from >= b { next.push((a, b)); continue }
+            if g.from - a > SLIVER { next.push((a, g.from)) }
+            if b - g.to > SLIVER { next.push((g.to, b)) }
+        }
+        left = next
+    }
+    left
+}
+
+/// Less than this is not worth a part of its own.
+priv const SLIVER: f64 = 0.05
+/// The shortest clip worth keeping.
+pub const LEAST: f64 = 0.5
+
+/// How long the parts are together.
+pub fn Cut.seconds(c: Cut) -> f64 { let n: f64 = 0.0; for (a, b) in c.kept() { n += b - a }; n }
+
+/// Leaves out what is between `a` and `b`, or says that it cannot. What follows has to start at one of `keys`,
+/// where the clip has a whole picture, so a little more may stay.
+pub fn Cut.leave_out(mut c: Cut, a: f64, b: f64, keys: [f64]) -> bool {
+    let (a, b) = (std.num.min(a, b), std.num.max(a, b))
+    let was = c.clone()
+    if b >= c.to - SLIVER { c.to = std.num.max(a, c.from) }
+    else if a <= c.from + SLIVER { c.from = b }
+    else {
+        let end = a
+        for k in keys { if k <= b + 0.001 { end = std.num.max(end, k) } }
+        if end - a < SLIVER { return false }
+        c.gone.push(Gap { from: a, to: end })
+    }
+    if c.seconds() < LEAST { c = move was; return false }
+    true
+}
+
+test "parts are left out up to the last whole picture" {
+    let keys = [0.0f64, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0]
+    let c = Cut { path: "a", from: 0.0, to: 10.0 }
+    // Either way round.
+    assert c.leave_out(4.5, 2.5, keys) && c.kept() == [(0.0, 2.5), (4.0, 10.0)] && c.seconds() == 8.5
+    // There is no whole picture in between.
+    assert !c.leave_out(6.2, 6.8, keys) && c.gone.len() == 1
+    // At the ends it is a trim, to the picture.
+    assert c.leave_out(0.0, 0.7, keys) && c.leave_out(9.3, 10.0, keys) && c.kept() == [(0.7, 2.5), (4.0, 9.3)]
+    // Parts that overlap, and one that would leave nothing.
+    assert c.leave_out(3.0, 6.5, keys) && c.kept() == [(0.7, 2.5), (6.0, 9.3)]
+    assert !c.leave_out(0.8, 9.2, []) && !c.leave_out(0.7, 9.3, keys) && c.kept().len() == 2
+}
 
 @derive(std.Json) priv struct Cuts { cuts: Vec<Cut> = [] }
 
@@ -28,28 +86,31 @@ pub fn save_cuts(all: Vec<Cut>) needs { win.Os, std.Unsafe, std.sys.Fs } {
     } catch { std.sys.IoError { .. } => false }
 }
 
-/// Notes where `path` is cut. Keeping all of a clip needs no note.
-pub fn note_cut(mut all: Vec<Cut>, path: str, from: f64, to: f64, length: f64) {
+/// Notes where a clip is cut. Keeping all of it needs no note.
+pub fn note_cut(mut all: Vec<Cut>, cut: Cut, length: f64) {
     let left: Vec<Cut> = []
-    for c in all { if c.path != path { left.push(c.clone()) } }
-    if from > 0.0 || to < length { left.push(Cut { path: path.clone(), from, to }) }
+    for c in all { if c.path != cut.path { left.push(c.clone()) } }
+    if cut.changes(length) { left.push(cut.clone()) }
     all = left
 }
 
+/// Whether a clip of this length is any different with it.
+pub fn Cut.changes(c: Cut, length: f64) -> bool { c.from > 0.0 || c.to < length || c.gone.len() > 0 || c.silent }
+
 /// Where `path` was cut, if that still makes sense for its length.
-pub fn cut_of(all: Vec<Cut>, path: str, length: f64) -> Option<(f64, f64)> {
-    for c in all { if c.path == path && c.from >= 0.0 && c.from < c.to && c.to <= length + 0.01 { return .Some((c.from, std.num.min(c.to, length))) } }
+pub fn cut_of(all: Vec<Cut>, path: str, length: f64) -> Option<Cut> {
+    for c in all { if c.path == path && c.from >= 0.0 && c.from < c.to && c.to <= length + 0.01 { return .Some(Cut { to: std.num.min(c.to, length), ..c.clone() }) } }
     .None
 }
 
 test "a cut is remembered until the whole clip is kept again" {
     let all: Vec<Cut> = []
-    note_cut(mut all, "a", 2.0, 5.0, 10.0)
-    note_cut(mut all, "b", 0.0, 9.0, 10.0)
-    note_cut(mut all, "a", 3.0, 5.0, 10.0)
+    note_cut(mut all, Cut { path: "a", from: 2.0, to: 5.0 }, 10.0)
+    note_cut(mut all, Cut { path: "b", from: 0.0, to: 9.0 }, 10.0)
+    note_cut(mut all, Cut { path: "a", from: 3.0, to: 5.0 }, 10.0)
     assert all.len() == 2
-    assert cut_of(all, "a", 10.0) == .Some((3.0, 5.0))
+    assert cut_of(all, "a", 10.0) == .Some(Cut { path: "a", from: 3.0, to: 5.0 })
     assert cut_of(all, "a", 4.0).is_none()
-    note_cut(mut all, "a", 0.0, 10.0, 10.0)
+    note_cut(mut all, Cut { path: "a", from: 0.0, to: 10.0 }, 10.0)
     assert cut_of(all, "a", 10.0).is_none() && all.len() == 1
 }

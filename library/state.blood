@@ -59,6 +59,12 @@ pub enum Msg {
     MarkFrom
     MarkTo
     Trim
+    /// Shows what a clip can be edited with, or the other buttons again.
+    Edit
+    /// Starts leaving out a part where the needle is, then ends it there.
+    CutPart
+    /// Saves the clip without its sound, or with it.
+    Silent
     /// Puts the clip on the internet, and its link on the clipboard.
     Link
     /// Opens the choice of motion blur for a clip, or closes it. Then what was chosen, and to stop making it.
@@ -75,7 +81,7 @@ pub enum Msg {
     Delete
     DeleteNow
     Keep
-    /// Keeps the whole clip again.
+    /// Takes back the last part that was left out, or else keeps the whole clip again.
     Whole
     /// Shows only the clips that have every word of this.
     Find { text: str }
@@ -170,7 +176,19 @@ pub struct Opened {
     pub shown: Option<(u32, u32)> = .None
     pub broken: bool = false
     pub trimming: bool = false
+    pub editing: bool = false
+    /// What is left out, the last one last, and where the next one was started.
+    pub gone: Vec<Gap> = []
+    pub cutting: Option<f64> = .None
+    pub silent: bool = false
+    /// When the clip has a whole picture.
+    pub keys: Vec<f64> = []
 }
+
+pub fn Opened.cut(o: Opened) -> Cut { Cut { path: o.item.path.clone(), from: o.from, to: o.to, gone: o.gone.clone(), silent: o.silent } }
+
+/// How loud the clip plays when the volume is `percent`.
+priv fn Opened.loudness(o: Opened, percent: u32) -> f64 { if o.silent { 0.0 } else { loudness(percent) } }
 
 /// A clip that is being given a name, and the name so far. `here` when it is typed where the open
 /// clip's name is, and not in a question.
@@ -659,13 +677,13 @@ priv fn State.link(mut s: State, d: Desk, path: str) needs { win.Os, std.sys.Fs 
     if s.links.get_cloned(mark) is .Some(url) { s.copy_link(url, ""); return }
     if bytes > MOST_SENT { s.say(too_large(bytes)); return }
     // Who has set an end may expect that only that part is sent.
-    let whole = if s.open is .Some(o) { o.from <= 0.0 && o.to >= o.item.seconds } else { true }
+    let whole = if s.open is .Some(o) { !o.cut().changes(o.item.seconds) } else { true }
     d.link(path)
     s.linking = path.clone()
     s.linking_mark = mark
     s.sent = 0
     s.waiting += 1
-    s.say(if whole { "Making a link" } else { "Making a link to the whole clip. Save the trim first to share only that." })
+    s.say(if whole { "Making a link" } else { "Making a link to the whole clip. Save your edit first to share that." })
 }
 
 /// Nobody wants the link that is being made.
@@ -744,9 +762,9 @@ pub fn State.on(mut s: State, d: Desk, msg: Msg) needs { win.Os, win.Notify, std
             if twice { s.set_full(!s.full) }
         }
         .Full => s.set_full(!s.full)
-        .Play | .Seek { .. } | .Scrub { .. } | .Jump { .. } | .Nudge { .. } | .Hold { .. } | .From { .. } | .To { .. } | .MarkFrom | .MarkTo | .Whole => s.playback(msg)
+        .Play | .Seek { .. } | .Scrub { .. } | .Jump { .. } | .Nudge { .. } | .Hold { .. } | .From { .. } | .To { .. } | .MarkFrom | .MarkTo | .Whole | .Edit | .CutPart | .Silent => s.playback(msg)
         .Trim => {
-            let job = if s.open is .Some(o) { if o.trimming { Option<Job>.None } else { Option<Job>.Some(Job.Trim { path: o.item.path.clone(), from: o.from, to: o.to }) } } else { Option<Job>.None }
+            let job = if s.open is .Some(o) { if o.trimming { Option<Job>.None } else { Option<Job>.Some(Job.Trim { path: o.item.path.clone(), keep: o.cut().kept(), silent: o.silent }) } } else { Option<Job>.None }
             if move job is .Some(j) { d.add(move j); s.waiting += 1; s.with_open({ mut o => o.trimming = true }) }
         }
         .Link => if targets.len() > 0 { s.link(d, targets[0]) }
@@ -801,7 +819,7 @@ pub fn State.on(mut s: State, d: Desk, msg: Msg) needs { win.Os, win.Notify, std
             s.close_clip()
             // Nor does anyone want to share what they delete.
             if doomed.any({ p => p == s.linking }) { s.unlink(d) }
-            for p in doomed { note_cut(mut s.cuts, p, 0.0, 0.0, 0.0) }
+            for p in doomed { note_cut(mut s.cuts, Cut { path: p.clone(), from: 0.0, to: 0.0 }, 0.0) }
             save_cuts(s.cuts)
             s.page = .Clips
             s.selected = []
@@ -972,7 +990,7 @@ pub fn State.settle_soon(mut s: State, sound: Option<u64>) needs { win.Os } {
 
 priv fn State.set_volume(mut s: State, v: u32) needs { win.Os, std.Unsafe } {
     s.settings.player_volume = v
-    s.with_open { mut o => if o.player is .Some(p) { p.volume(loudness(v)) } }
+    s.with_open { mut o => if o.player is .Some(p) { p.volume(o.loudness(v)) } }
     s.settle_soon(.None)
 }
 
@@ -1246,7 +1264,7 @@ priv fn State.take(mut s: State, d: Desk, move done: Done) needs { win.Os, win.N
                 }
             }
         }
-        .Trimmed(_) => { s.with_open({ mut o => o.trimming = false }); s.say("Saved the trimmed clip"); s.rescan(d) }
+        .Trimmed(_) => { s.with_open({ mut o => o.trimming = false }); s.say("Saved as a new clip"); s.rescan(d) }
         .Checked { release, asked } => {
             if asked { s.say(if release.is_some() { "An update is ready" } else if s.version.len() == 0 { "This copy was not installed, so it cannot update itself" } else { "Horny Clipper is up to date" }) }
             // Not in the place of one that is being fetched.
@@ -1340,15 +1358,16 @@ pub fn State.open_file(mut s: State, d: Desk, path: str) needs { win.Os, win.Not
 priv fn State.open_item(mut s: State, d: Desk, item: Item) needs { win.Os, win.Notify, std.Unsafe, std.sys.Fs, ui.WindowHost } {
     s.close_clip()
     let o = Opened { to: item.seconds, item: item.clone() }
-    if cut_of(s.cuts, item.path, item.seconds) is .Some(c) { o.from = c.0; o.to = c.1; o.at = c.0 }
+    if cut_of(s.cuts, item.path, item.seconds) is .Some(c) { o.from = c.from; o.to = c.to; o.at = c.from; o.gone = c.gone.clone(); o.silent = c.silent }
     if item.video {
         let m = about(item.path)
         o.lead = m.lead
+        o.keys = m.keys.clone()
         // The thumbnail of a file that Horny Clipper did not save has its shape too.
         o.sized = m.w > 0 && m.h > 0
         for t in s.thumbs { if t.path == item.path && t.w > 0 && t.h > 0 { o.w = t.w; o.h = t.h } }
         if m.w > 0 && m.h > 0 { o.w = m.w; o.h = m.h }
-        start(mut o, loudness(s.settings.player_volume), s.pixels_of(o), o.from, true)
+        start(mut o, o.loudness(s.settings.player_volume), s.pixels_of(o), o.from, true)
     } else { d.add(.View { path: item.path.clone() }); s.waiting += 1 }
     s.open = .Some(move o)
     s.page = .Clip
@@ -1467,7 +1486,12 @@ priv fn step(mut o: Opened) -> bool needs { win.Os, std.Unsafe } {
             let at = std.num.max(p.at() - o.lead, 0.0)
             // The player's clock steps back a little when the sound starts. The needle waits for it.
             if at > o.at || o.at - at > 0.3 { o.at = at }
-            if o.at >= o.to - 0.01 || p.ended() { o.at = o.from; p.seek(o.from + o.lead); p.play(true) }
+            for g in o.gone { if o.at >= g.from && o.at < g.to - 0.01 { o.at = g.to; p.seek(g.to + o.lead) } }
+            if o.at >= o.to - 0.01 || p.ended() {
+                // Going round would turn the part that is being left out inside out.
+                if o.cutting.is_some() { o.at = o.to; o.playing = false; p.play(false) }
+                else { o.at = o.from; p.seek(o.from + o.lead); p.play(true) }
+            }
         }
     }
     let moved = std.f64.abs(o.at - o.drawn) * STEPS > o.item.seconds
@@ -1501,10 +1525,11 @@ priv fn State.new_picture(mut s: State) needs { win.Os, std.Unsafe, ui.WindowHos
 priv fn State.playback(mut s: State, msg: Msg) needs { win.Os, std.Unsafe } {
     let cut = Option<Cut>.None
     let whole: f64 = 0.0
+    let refused = ""
+    let percent = s.settings.player_volume
     s.with_open { mut o =>
         let length = o.item.seconds
-        // The shortest clip worth keeping.
-        let least = std.num.min(0.5, length)
+        let least = std.num.min(LEAST, length)
         let goto: Option<f64> = .None
         match msg {
             .Play => o.playing = !o.playing
@@ -1517,7 +1542,21 @@ priv fn State.playback(mut s: State, msg: Msg) needs { win.Os, std.Unsafe } {
             .To(at) => { o.to = std.num.clamp(at.to_f64() * length, o.from + least, length); goto = .Some(o.to); o.playing = false }
             .MarkFrom => o.from = std.num.clamp(o.at, 0.0, o.to - least)
             .MarkTo => o.to = std.num.clamp(o.at, o.from + least, length)
-            .Whole => { o.from = 0.0; o.to = length }
+            .Whole => {
+                if o.cutting.is_some() { o.cutting = .None }
+                else if o.gone.len() > 0 { o.gone.truncate(o.gone.len() - 1) }
+                else { o.from = 0.0; o.to = length }
+            }
+            .Edit => { o.editing = !o.editing; o.cutting = .None }
+            .CutPart => {
+                if o.cutting is .Some(a) {
+                    let c = o.cut()
+                    if c.leave_out(a, o.at, o.keys) { o.from = c.from; o.to = c.to; o.gone = c.gone.clone() }
+                    else { refused = if o.keys.len() == 0 { "Only clips that Horny Clipper saved can have parts cut out" } else { "That part is too short to cut out. Make it a little over a second." } }
+                    o.cutting = .None
+                } else { o.cutting = .Some(o.at) }
+            }
+            .Silent => { o.silent = !o.silent; if o.player is .Some(p) { p.volume(o.loudness(percent)) } }
             _ => {}
         }
         if goto is .Some(t) { o.at = std.num.clamp(t, 0.0, length) }
@@ -1526,10 +1565,11 @@ priv fn State.playback(mut s: State, msg: Msg) needs { win.Os, std.Unsafe } {
             p.play(o.playing)
         }
         whole = length
-        cut = .Some(Cut { path: o.item.path.clone(), from: o.from, to: o.to })
+        cut = .Some(o.cut())
     }
+    if refused.len() > 0 { s.say(refused) }
     if cut is .Some(c) {
-        if msg is .From { .. } | .To { .. } | .MarkFrom | .MarkTo | .Whole { note_cut(mut s.cuts, c.path, c.from, c.to, whole); s.cut_changed = true }
+        if msg is .From { .. } | .To { .. } | .MarkFrom | .MarkTo | .Whole | .CutPart | .Silent { note_cut(mut s.cuts, c, whole); s.cut_changed = true }
     }
 }
 

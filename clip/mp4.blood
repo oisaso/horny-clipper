@@ -35,6 +35,8 @@ pub struct Stream {
     /// The `avcC`, `hvcC` or `av1C` record, or AAC's AudioSpecificConfig.
     pub config: Vec<u8> = []
     pub chunks: Vec<Chunk> = []
+    /// Whether each chunk starts with a whole picture, as those of Horny Clipper do.
+    pub blocks: bool = true
 }
 
 /// A clip from `from` to `to` over streams that may start earlier, with what happened in the game
@@ -501,6 +503,12 @@ priv fn parse_track(trak: [u8]) -> Stream fails { BadMovie } {
         s.chunks.push(move c)
         next += n
     }
+    if video {
+        let stss = child(stbl, "stss")
+        s.blocks = be32(stss, 4).to_u64() == s.chunks.len()
+        let n: u64 = 1
+        for i in 0..s.chunks.len() { if be32(stss, 8 + i * 4).to_u64() != n { s.blocks = false }; n += s.chunks[i].samples.len() }
+    }
     move s
 }
 
@@ -527,6 +535,92 @@ pub fn Movie.cut(move m: Movie, from: i64, to: i64) -> Movie {
     }
     out.align()
     move out
+}
+
+/// Puts parts of a clip one after another. Each but the first starts where one of the picture's chunks does,
+/// so nothing is encoded again and there is nothing to hide between them.
+pub fn Movie.join(m: Movie, parts: [(i64, i64)]) -> Movie {
+    let out = Movie { from: parts[0].0, place: m.place.clone(), blur: m.blur }
+    for s in m.streams { let empty = s.clone(); empty.chunks = []; out.streams.push(move empty) }
+    let video = m.streams[0].chunks
+    // Where the next part goes, and until when there is sound.
+    let end = out.from
+    let heard: i64 = 0
+    for i in 0..parts.len() {
+        let (from, to) = parts[i]
+        let first: u64 = 0
+        // Seconds in fractions come back a little less than they were.
+        for k in 1..video.len() { if video[k].start <= from + MILLISECOND { first = k } }
+        if first >= video.len() { break }
+        let begin = if i == 0 { from } else { video[first].start }
+        let shift = end - begin
+        for k in first..video.len() {
+            let c = video[k].clone()
+            while c.samples.len() > 0 && c.samples[c.samples.len() - 1].at >= to {
+                c.bytes -= c.samples[c.samples.len() - 1].size.to_u64()
+                c.samples.truncate(c.samples.len() - 1)
+            }
+            if c.samples.len() == 0 { break }
+            c.move_by(shift)
+            out.streams[0].chunks.push(move c)
+        }
+        if m.streams.len() > 1 {
+            let frame = 1024 * TICKS / m.streams[1].rate.to_i64()
+            if i == 0 { heard = video[first].start - frame }
+            for whole in m.streams[1].chunks {
+                let skip: u64 = 0
+                while skip < whole.samples.len() && (whole.samples[skip].at + shift < heard - frame / 2 || i > 0 && whole.samples[skip].at < begin - frame / 2) { skip += 1 }
+                let stop = skip
+                while stop < whole.samples.len() && whole.samples[stop].at + frame / 2 < to { stop += 1 }
+                if stop == skip { continue }
+                let c = whole.clone()
+                for k in 0..skip { c.offset += whole.samples[k].size.to_u64() }
+                c.samples = whole.samples[skip..stop].to_vec()
+                c.bytes = 0
+                for f in c.samples { c.bytes += f.size.to_u64() }
+                c.start = c.samples[0].at
+                c.move_by(shift)
+                heard = c.samples[c.samples.len() - 1].at + frame
+                out.streams[1].chunks.push(move c)
+            }
+        }
+        for k in m.marks { if k.at >= begin && k.at < to { out.marks.push(Mark { at: k.at + shift, what: k.what }) } }
+        end += to - begin
+    }
+    out.to = end
+    out.align()
+    move out
+}
+
+priv fn Chunk.move_by(mut c: Chunk, by: i64) {
+    c.start += by
+    for i in 0..c.samples.len() { c.samples[i].at += by }
+}
+
+test "parts of a clip are joined with their sound and what happened in them" {
+    let whole = sample_movie()
+    whole.marks = [Mark { at: TICKS, what: .Kill }, Mark { at: 2 * TICKS + TICKS / 2, what: .Death }, Mark { at: 4 * TICKS, what: .Own }]
+    // From 0.5 to 1.25, and from 3 to 5 seconds.
+    let m = whole.join([(TICKS / 2, TICKS * 5 / 4), (3 * TICKS - 3, 5 * TICKS)])
+    assert m.from == TICKS / 2 && m.to == TICKS * 5 / 4 + 2 * TICKS
+    let pictures = m.streams[0].chunks
+    assert pictures.len() == 4 && pictures[1].samples.len() == 15 && pictures[1].bytes == 15 && pictures[2].start == TICKS * 5 / 4
+    assert m.marks == [Mark { at: TICKS, what: .Kill }, Mark { at: TICKS * 9 / 4, what: .Own }]
+    // Counting frames, as players do, the sound is never more than a frame away from where it belongs.
+    let frame = 1024 * TICKS / 48_000
+    let clock = m.streams[1].chunks[0].start
+    let n: i64 = 0
+    for c in m.streams[1].chunks {
+        let off = c.start - (clock + n * frame)
+        assert off < frame && off > -frame
+        n += c.samples.len().to_i64()
+    }
+    let over = clock + n * frame - m.to
+    assert over < 2 * frame && over > -2 * frame
+    // One part is what a trim makes, but for half a frame of sound at the end.
+    let (one, trim) = (whole.join([(TICKS * 5 / 2, TICKS * 7 / 2)]), whole.clone().cut(TICKS * 5 / 2, TICKS * 7 / 2))
+    assert one.from == trim.from && one.to == trim.to && one.streams[0].chunks[0].start == trim.streams[0].chunks[0].start && one.streams[1].chunks[0].start == trim.streams[1].chunks[0].start
+    assert one.streams[0].chunks.len() == trim.streams[0].chunks.len() && one.streams[1].chunks.len() == trim.streams[1].chunks.len()
 }
 
 /// Starts the sound where the picture's first keyframe is. Players that ignore edit lists, as
@@ -596,6 +690,11 @@ test "a header parses back to the same streams" {
     assert back.streams[0].chunks.len() == 5 && back.streams[0].chunks[0].offset == h.len()
     assert back.streams[0].chunks[0].start == 0 - TICKS / 2
     assert back.streams[0].chunks[3].samples[7].size == 1
+    assert back.streams[0].blocks
+    // As many chunks as whole pictures, but one of them starts elsewhere.
+    let moov = h[f.2 + v.1..f.2 + v.2].to_vec()
+    for i in 0..moov.len() - 20 { if moov[i] == 's' && moov[i + 1] == 't' && moov[i + 2] == 's' && moov[i + 3] == 's' { moov[i + 19] += 1; break } }
+    assert !parse(moov)?.streams[0].blocks
 }
 
 test "HEVC and AV1 read back as what they are" {

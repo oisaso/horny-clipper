@@ -115,6 +115,9 @@ priv fn words_about(tip: Tip) -> str {
         .Nothing => ""
         .Link => "Uploads this to catbox.moe and copies the link. Anyone who has it can watch, and it cannot be taken back. Press again to stop it on the way."
         .Smear => "Adds motion blur to this clip, or changes how strong it is. The clip as it was recorded stays. Performance: ${SMEAR_COST}"
+        .Edit => "Trim the clip, cut parts out of it or take its sound away. It is saved as a new clip, at the same quality."
+        .CutPart => "Press it where the part starts, move on, and press it again where it ends. Clips can only be joined about once a second, so up to a second more can stay."
+        .Silent => "Saves the new clip with its sound, or without."
         .Stable => "Add a copy to the clips of stable Horny Clipper"
         .Theme => "A ready set of colors. Pick one, then change any color below."
         .Colour(slot) => match slot {
@@ -594,10 +597,10 @@ priv fn opened(s: State, o: Opened, mut v: ui.View<Msg>) -> (Tip, (f32, f32)) {
     let tip = Tip.Nothing
     let room_w = v.width() - EDGE * 2.0
     let marked = o.item.marks.len() > 0
-    let trimmed = o.item.video && (o.from > 0.0 || o.to < o.item.seconds)
+    let trimmed = o.item.video && o.cut().changes(o.item.seconds)
     let dev = s.mine.is_some()
     // Without the words of the buttons there is room for all of them in the smallest window.
-    let narrow = room_w < (if dev { 1180.0 } else { 1040.0 }) + (if trimmed { 210.0 } else { 0.0 })
+    let narrow = room_w < (if dev { 1180.0 } else { 1040.0 }) + (if trimmed && !o.editing { 210.0 } else { 0.0 })
     let room_h = std.num.max(v.height() - 60.0 - if !o.item.video { 78.0 } else if marked { 162.0 } else { 132.0 }, 120.0)
     let pad = v.style(rising(10.0, ui.Style { pad: ui.Insets { left: EDGE, top: 0.0, right: EDGE, bottom: 0.0 } }))
     let stage = v.style(ui.Style { bg: .Some(p.stage), clip_children: true, radius: 16.0, border_w: 1.0, border: .Some(p.rim) })
@@ -628,7 +631,7 @@ priv fn opened(s: State, o: Opened, mut v: ui.View<Msg>) -> (Tip, (f32, f32)) {
                     else { button(p, mut v, "marks", "Markers", .Glass, .Filter) }
                 }
                 glyph_button(p, mut v, "full", "Full screen", "\u{e740}", .Full)
-                if !(narrow && dev && trimmed) { v.text("time", "${clock(o.at)} of ${clock(o.item.seconds)}", v.style(text_style(13.0, ui.FACE_REGULAR, p.muted))) }
+                if !(narrow && (dev && trimmed || o.editing)) { v.text("time", "${clock(o.at)} of ${clock(o.item.seconds)}", v.style(text_style(13.0, ui.FACE_REGULAR, p.muted))) }
             }
             v.space()
             // First, so that the others are where they are in stable Horny Clipper.
@@ -637,12 +640,22 @@ priv fn opened(s: State, o: Opened, mut v: ui.View<Msg>) -> (Tip, (f32, f32)) {
                     if narrow { icon_button(p, mut v, "stable", "Copy to stable", "tray", .ToStable) } else { button(p, mut v, "stable", "Copy to stable", .Glass, .ToStable) }
                 }
             }
-            if trimmed {
-                let length = if o.to - o.from < 60.0 { "${tenths(o.to - o.from)} s" } else { clock(o.to - o.from) }
-                button(p, mut v, "whole", if narrow { "Undo" } else { "Undo trim" }, .Glass, .Whole)
+            if o.item.video && o.editing {
+                tip = tip.or(tipped(mut v, "part", .CutPart) { mut v => button(p, mut v, "part", if o.cutting.is_some() { "Cut to here" } else { "Cut from here" }, if o.cutting.is_some() { .Danger } else { .Glass }, .CutPart) })
+                tip = tip.or(tipped(mut v, "silent", .Silent) { mut v => button(p, mut v, "silent", if o.silent { "Sound: off" } else { "Sound: on" }, .Glass, .Silent) })
+            }
+            if trimmed || o.cutting.is_some() {
+                let kept = o.cut().seconds()
+                let length = if kept < 60.0 { "${tenths(kept)} s" } else { clock(kept) }
+                button(p, mut v, "whole", "Undo", .Glass, .Whole)
                 button(p, mut v, "trim", if o.trimming { "Saving" } else if narrow { "Save ${length}" } else { "Save ${length} as a new clip" }, .Blood, .Trim)
                 divider(p, mut v, "after")
             }
+            if o.item.video {
+                tip = tip.or(tipped(mut v, "edit", .Edit) { mut v => button(p, mut v, "edit", if o.editing { "Done" } else { "Edit" }, .Glass, .Edit) })
+            }
+            // The tools of the edit need the room.
+            if o.item.video && o.editing { return }
             let starred = s.starred.contains(o.item.path)
             face_button(p, mut v, "star", if starred { "Remove from favorites" } else { "Add to favorites" }, .StarThese) { mut v =>
                 v.system_symbol("icon", if starred { "star.fill" } else { "star" }, 16.0, 14.0, ui.FACE_MEDIUM, ui.IconTint.Color { color: if starred { p.mark } else { p.text } })
@@ -670,8 +683,9 @@ priv fn opened(s: State, o: Opened, mut v: ui.View<Msg>) -> (Tip, (f32, f32)) {
     // A name is typed above.
     if s.naming.is_some() { return (tip, (room_w, room_h)) }
     let none = ui.Mods {}
-    v.key(.Escape, none, .Go(.Clips))
-    v.key(.Delete, none, .Delete)
+    v.key(.Escape, none, if o.editing { .Edit } else { .Go(.Clips) })
+    if !o.editing { v.key(.Delete, none, .Delete) }
+    if o.item.video { v.key(ui.KeyIn.Char { ch: 'e' }, none, .Edit) }
     v.key(ui.KeyIn.F { n: 2 }, none, .Rename)
     player_keys(o, mut v)
     (tip, (room_w, room_h))
@@ -688,6 +702,7 @@ priv fn player_keys(o: Opened, mut v: ui.View<Msg>) {
         v.key(ui.KeyIn.Char { ch: 'm' }, none, .Mute)
         v.key(ui.KeyIn.Char { ch: 'i' }, none, .MarkFrom)
         v.key(ui.KeyIn.Char { ch: 'o' }, none, .MarkTo)
+        if o.editing { v.key(ui.KeyIn.Char { ch: 'x' }, none, .CutPart) }
     }
 }
 
@@ -798,6 +813,15 @@ priv fn event_icon(what: clip.What, ink: ui.Color, mut c: ui.canvas.Ctx) {
 
 priv fn pt(x: f32, y: f32) -> ui.canvas.Pt { ui.canvas.Pt { x, y } }
 
+/// A piece of the bar in another colour.
+priv fn span(mut v: ui.View<Msg>, key: str, from: f32, to: f32, ink: ui.Color) {
+    v.row(key, ui.Box { h: .Fill, pad: ui.Insets.xy(0.0, 1.0) }) { mut v =>
+        v.decorative()
+        v.spacer("before", .Fixed(from), .Fill)
+        v.rect("part", ui.Box { w: .Fixed(std.num.max(to - from, 2.0)), h: .Fill, style: v.style(ui.Style { bg: .Some(ink) }) })
+    }
+}
+
 /// The bar under a clip: press anywhere to go there, and drag either end to trim.
 priv fn timeline(p: Ink, o: Opened, w: f32, mut v: ui.View<Msg>) {
     let bar = Bar { w, length: o.item.seconds }
@@ -814,6 +838,9 @@ priv fn timeline(p: Ink, o: Opened, w: f32, mut v: ui.View<Msg>) {
         v.row("kept", ui.Box { h: .Fill }) { mut v => v.decorative(); v.spacer("before", .Fixed(from), .Fill); v.rect("part", ui.Box { w: .Fixed(to - from), h: .Fill, style: v.style(stained(p, TUBE_R)) }) }
         // It runs as the clip plays.
         v.row("played", ui.Box { h: .Fill }) { mut v => v.decorative(); v.spacer("before", .Fixed(from), .Fill); tube(p, mut v, std.num.max(std.num.min(at + NEEDLE_W / 2.0, to) - from, 0.0), (o.at * 14.0).to_f32()) }
+        // What is left out, and what is about to be.
+        for i in 0..o.gone.len() { span(mut v, "gone${i}", bar.x(o.gone[i].from), bar.x(o.gone[i].to), p.stage) }
+        if o.cutting is .Some(a) { span(mut v, "cutting", bar.x(std.num.min(a, o.at)), bar.x(std.num.max(a, o.at)) + NEEDLE_W, p.danger.with_alpha(0.55)) }
         v.row("head", ui.Box { h: .Fill }) { mut v => v.decorative(); v.spacer("before", .Fixed(at), .Fill); needle(p, mut v) }
         v.row("left", ui.Box { h: .Fill }) { mut v =>
             v.spacer("before", .Fixed(from), .Fill)
