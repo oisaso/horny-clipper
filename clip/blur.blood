@@ -57,35 +57,85 @@ pub fn is_turn(steps: [(f32, f32, f32)], i: u64) -> bool {
 pub fn whole_part(by: i64, torn: f32) -> i64 { (by.to_f32() * std.num.clamp((0.3 - torn) / 0.15, 0.0, 1.0)).to_i64() }
 
 /// How many pictures before and after one say where it should have been.
-pub const AROUND: i64 = 3
+priv const AROUND: i64 = 3
 /// How far a picture may be moved in time, in percent of the time between two.
-pub const LEEWAY: i64 = 50
+priv const LEEWAY: i64 = 50
 
-/// How much earlier or later than `at` to look, so that a turning camera turns evenly. Games are not
-/// captured evenly: some pictures come twice and the next jumps twice as far, which looks like lag. `path` is
-/// how far the camera had turned at each of `times`, in pixels.
-pub fn evener(times: [i64], path: [(f32, f32)], at: i64, step: i64) -> i64 {
+/// How much earlier or later than it was captured picture `i` was of, if the camera turned evenly. `path` is how
+/// far it had turned at each of `times`, in pixels. Without much of a turn there is nothing to even out, and what
+/// little there seems to be is chance.
+priv fn evener(times: [i64], path: [(f32, f32)], i: u64, step: i64) -> i64 {
     if times.len() < 2 || step <= 0 { return 0 }
-    let (x, y): (f32, f32) = (0.0, 0.0)
     let weights: [f32; 4] = [0.3333, 0.2357, 0.0830, 0.0146]
-    for j in 0 - AROUND..AROUND + 1 {
-        let p = place(times, path, at + j * step)
-        let w = weights[(if j < 0 { 0 - j } else { j }).to_u64()]
-        x += p.0 * w
-        y += p.1 * w
-    }
-    // Without much of a turn there is nothing to even out, and what little there seems to be is chance.
-    let best = Option<f32>.None
+    let best: Option<f32> = .None
     let out: i64 = 0
-    for i in 0 - 25i64..26 {
-        let by = i * step * LEEWAY / 2500
-        let p = place(times, path, at + by)
-        let k = i.to_f32() / 25.0
-        let off = (p.0 - x) * (p.0 - x) + (p.1 - y) * (p.1 - y) + k * k * 1.5
-        let better = if best is .Some(b) { off < b } else { true }
-        if better { best = .Some(off); out = by }
+    for n in 0 - 25i64..26 {
+        let by = n * step * LEEWAY / 2500
+        // Where an even camera is at that time.
+        let (x, y): (f32, f32) = (0.0, 0.0)
+        for j in 0 - AROUND..AROUND + 1 {
+            let p = place(times, path, times[i] + by + j * step)
+            let w = weights[(if j < 0 { 0 - j } else { j }).to_u64()]
+            x += p.0 * w
+            y += p.1 * w
+        }
+        let (dx, dy) = (path[i].0 - x, path[i].1 - y)
+        let k = n.to_f32() / 25.0
+        let off = dx * dx + dy * dy + k * k * 1.5
+        if if best is .Some(b) { off < b } else { true } { best = .Some(off); out = by }
     }
     out
+}
+
+/// Finds out when each picture was really of. Games are not captured evenly: one made eighty times a second and seen
+/// sixty times moves on by one picture, then by two. Movement between two pictures would be slow and fast in
+/// turn, and its blur short and long, which looks like lag. Here are the pictures seen lately and, as far as is
+/// known by now, how the camera turned to each, where it had turned to, and when it was there if it turned evenly.
+pub struct Trail { at: Vec<i64> = [], turns: Vec<(f32, f32, f32)> = [], turned: Vec<(f32, f32)> = [], even: Vec<i64> = [] }
+
+pub fn Trail.saw(mut t: Trail, at: i64) { t.at.push(at) }
+
+/// The oldest picture whose turn is not known yet.
+pub fn Trail.asks(t: Trail) -> Option<i64> { if t.turns.len() < t.at.len() { .Some(t.at[t.turns.len()]) } else { .None } }
+
+pub fn Trail.heard(mut t: Trail, turn: (f32, f32, f32)) { t.turns.push(turn) }
+
+/// When the picture of `at` was really of; its own time when that is not known.
+pub fn Trail.when(t: Trail, at: i64) -> i64 {
+    for i in 0..t.even.len() { if t.at[i] == at { return t.even[i] } }
+    at
+}
+
+/// Works out what can be by now, for a video that has got to `at`. With `ended` no more pictures come.
+pub fn Trail.settle(mut t: Trail, at: i64, step: i64, ended: bool) {
+    let n = t.at.len()
+    if n == 0 { return }
+    // With nothing new for so long the camera stands still, and nothing comes that would say more about it.
+    let still = ended || t.at[n - 1] < at + step * 2
+    while t.turned.len() + (if still { 0 } else { 2 }) < t.turns.len() {
+        let i = t.turned.len()
+        let was: (f32, f32) = if i > 0 { t.turned[i - 1] } else { (0.0, 0.0) }
+        let by: (f32, f32) = if is_turn(t.turns.view_of(), i) { (t.turns[i].0, t.turns[i].1) } else { (0.0, 0.0) }
+        t.turned.push((was.0 + by.0, was.1 + by.1))
+    }
+    let known = t.turned.len()
+    while t.even.len() < known && (still || t.at[known - 1] >= t.at[t.even.len()] + step * (AROUND + 1)) {
+        let i = t.even.len()
+        let torn = std.num.max(t.turns[i].2, if i + 1 < t.turns.len() { t.turns[i + 1].2 } else { 0.0 })
+        let due = t.at[i] + whole_part(evener(t.at[0..known], t.turned.view_of(), i, step), torn)
+        // Never before the one before.
+        t.even.push(if i > 0 { std.num.max(due, t.even[i - 1] + step / 16) } else { due })
+    }
+    let old: u64 = 0
+    while old + 1 < t.even.len() && t.at[old + 1] < at - step * (AROUND + 3) { old += 1 }
+    if old == 0 { return }
+    t.at.drop_front(old)
+    t.turns.drop_front(old)
+    t.turned.drop_front(old)
+    t.even.drop_front(old)
+    // Small numbers stay exact.
+    let zero = t.turned[0]
+    for i in 0..t.turned.len() { t.turned[i] = (t.turned[i].0 - zero.0, t.turned[i].1 - zero.1) }
 }
 
 pub fn Settings.shutter(s: Settings) -> i64 { shutter_of(s.blur) }
@@ -197,19 +247,34 @@ priv fn unevenness(at: [f32]) -> f32 {
     most
 }
 
-test "a picture that came twice and the jump after it are evened out" {
-    let step: i64 = 166_666
-    let times: Vec<i64> = [i * step for i in 0..40i64]
-    // Twenty pixels each time, but each fifth picture is the one before again.
-    let path: Vec<(f32, f32)> = [((if i % 5 == 4 { i - 1 } else { i }).to_f32() * 20.0, 0.0) for i in 0..40i64]
-    let was = [p.0 for p in path]
+/// Where the camera is at each step of a clip when pictures seen at each step had it at `made`.
+priv fn evened(made: Vec<f32>, step: i64) -> Vec<f32> {
+    let t = Trail {}
+    let when: Vec<i64> = []
     let now: Vec<f32> = []
-    for t in times {
-        let by = evener(times.view_of(), path.view_of(), t, step)
-        assert by <= step / 2 && by >= 0 - step / 2
-        now.push(place(times.view_of(), path.view_of(), t + by).0)
+    let path: Vec<(f32, f32)> = [(x, 0.0) for x in made]
+    let n = made.len().to_i64()
+    for i in 0..n {
+        let u = i.to_u64()
+        t.saw(i * step)
+        // The graphics card answers a picture later.
+        if u > 0 { t.heard(if u == 1 { (0.0, 0.0, 1.0) } else { (made[u - 1] - made[u - 2], 0.0, 0.0) }) }
+        t.settle((i - 11) * step, step, false)
+        assert t.at.len() < 24
+        if i >= 9 { when.push(t.when((i - 9) * step)) }
+        if i >= 20 { now.push(place(when.view_of(), path[0..when.len()], (i - 11) * step).0) }
     }
-    assert unevenness(was.view_of()) > 19.0 && unevenness(now.view_of()) < 9.0
+    now
+}
+
+test "a game that is slower or faster than the screen turns evenly" {
+    let step: i64 = 166_666
+    // Each fifth picture is the one before again, and the next jumps twice as far.
+    let slow: Vec<f32> = [(if i % 5 == 4 { i - 1 } else { i }).to_f32() * 20.0 for i in 0..200i64]
+    // Eighty pictures a second, of which the screen shows sixty.
+    let fast: Vec<f32> = [(i * 4 / 3).to_f32() * 15.0 for i in 0..200i64]
+    assert unevenness(slow.view_of()) > 19.0 && unevenness(evened(slow, step).view_of()) < 8.0
+    assert unevenness(fast.view_of()) > 14.0 && unevenness(evened(fast, step).view_of()) < 4.0
 }
 
 test "a cut is not a turn" {
@@ -224,11 +289,11 @@ test "what turns evenly, or not at all, stays where it is" {
     let even: Vec<(f32, f32)> = [(i.to_f32() * 30.0, i.to_f32() * -7.0) for i in 0..20i64]
     let still: Vec<(f32, f32)> = [((i % 2).to_f32() * 0.5, 0.0) for i in 0..20i64]
     for i in 4..16u64 {
-        assert evener(times.view_of(), even.view_of(), times[i], step) == 0
-        let by = evener(times.view_of(), still.view_of(), times[i], step)
+        assert evener(times.view_of(), even.view_of(), i, step) == 0
+        let by = evener(times.view_of(), still.view_of(), i, step)
         assert by < step / 8 && by > 0 - step / 8
     }
-    assert evener([], [], 0, step) == 0 && evener([5], [(1.0, 1.0)], 5, step) == 0
+    assert evener([], [], 0, step) == 0 && evener([5], [(1.0, 1.0)], 0, step) == 0
 }
 
 priv fn near(a: f32, b: f32) -> bool { a - b < 0.001 && b - a < 0.001 }

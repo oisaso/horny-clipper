@@ -3,7 +3,9 @@
 namespace library
 
 pub const BLURS: [str; 4] = ["Off", "Light", "Medium", "Strong"]
-priv const ENDINGS: [str; 4] = ["", " light blur", " medium blur", " strong blur"]
+priv const ENDINGS: [str; 5] = ["", " light blur", " medium blur", " strong blur", " small"]
+/// Instead of a blur: the clip is made small enough to send.
+pub const SMALL: u32 = 4
 
 /// The clip whose blur is being chosen, the one without that it is made from, which may be the same, and
 /// how much it has now. `had` is what was recorded into that one, as a shutter. `old` is one that would be better
@@ -11,7 +13,7 @@ priv const ENDINGS: [str; 4] = ["", " light blur", " medium blur", " strong blur
 pub struct Smear { pub path: str, pub origin: str, pub level: u32, pub had: i64 = 0, pub old: bool = false }
 
 /// `a.mp4` to `a strong blur.mp4`.
-pub fn blurred_name(origin: str, level: u32) -> str { "${origin[0..origin.len() - 4]}${ENDINGS[std.num.min(level, 3).to_u64()]}.mp4" }
+pub fn blurred_name(origin: str, level: u32) -> str { "${origin[0..origin.len() - 4]}${ENDINGS[std.num.min(level, SMALL).to_u64()]}.mp4" }
 
 /// What a clip with such a name was made from, and how much blur it got. Any other is its own.
 pub fn blur_in(path: str) -> (str, u32) {
@@ -69,22 +71,36 @@ priv const SURE: u64 = 1000
 /// Why there is no blurred clip.
 pub struct NoBlur { pub why: str }
 
-/// Saves `path` with blur as `to`. `progress` gets how much is done, in percent, and stops it with false.
+priv const TOO_LONG: str = "This clip is too long to fit into 20 MB. Cut it shorter first, with Edit."
+
+/// Saves `path` with blur, or `SMALL`, as `to`. `progress` gets how much is done, in percent, and stops it with false.
 pub fn blur_clip(path: str, to: str, level: u32, had: i64, progress: |u64| -> bool) needs { win.Os, std.Unsafe, std.sys.Fs } fails { NoBlur } {
     // Under other names until it is whole, so that no list of clips takes half of one.
     let frames = "${to}.frames"
     let part = "${to}.part"
-    let why = try { make(path, frames, part, level, had, progress)?; std.sys.Fs.rename(part, to)?; "" } catch {
+    let why = try {
+        // Encoders keep to a rate only roughly: when it became too large after all, once more with less.
+        let room = clip.SENDABLE.to_f64()
+        for _ in 0..4 {
+            make(path, frames, part, level, had, room, progress)?
+            let size = std.sys.Fs.stat(part)?.len
+            if level != SMALL || size <= clip.SENDABLE { break }
+            room = room * clip.SENDABLE.to_f64() / size.to_f64() * 0.98
+        }
+        if level == SMALL && std.sys.Fs.stat(part)?.len > clip.SENDABLE { fail NoBlur { why: TOO_LONG } }
+        std.sys.Fs.rename(part, to)?
+        ""
+    } catch {
         win.Error { what, .. } => "Could not ${what}"
-        clip.BadMovie { why } => "This clip cannot be blurred: ${why}"
-        std.sys.IoError { .. } => "Could not write the blurred clip. Is the drive full?"
+        clip.BadMovie { why } => "Could not read this clip: ${why}"
+        std.sys.IoError { .. } => "Could not write the new clip. Is the drive full?"
         NoBlur { why } => why
     }
     for p in [frames, part] { let _ = try { std.sys.Fs.remove(p)?; true } catch { std.sys.IoError { .. } => false } }
     if why.len() > 0 { fail NoBlur { why } }
 }
 
-priv fn make(path: str, frames: str, part: str, level: u32, had: i64, progress: |u64| -> bool) needs { win.Os, std.Unsafe, std.sys.Fs } fails { NoBlur, win.Error, clip.BadMovie, std.sys.IoError } {
+priv fn make(path: str, frames: str, part: str, level: u32, had: i64, room: f64, progress: |u64| -> bool) needs { win.Os, std.Unsafe, std.sys.Fs } fails { NoBlur, win.Error, clip.BadMovie, std.sys.IoError } {
     let source = std.sys.Fs.open(path, .Read)?
     defer std.sys.Fs.close_quiet(move source)
     let bytes = std.sys.Fs.stat(path)?.len
@@ -92,9 +108,10 @@ priv fn make(path: str, frames: str, part: str, level: u32, had: i64, progress: 
     {
         let out = std.sys.Fs.open(frames, .Truncate)?
         defer std.sys.Fs.close_quiet(move out)
-        expose(path, bytes, mut m, out, clip.shutter_more(level, had), progress)?
+        let aim = if level == SMALL { Option<clip.Small>.Some(small_enough(m, room)?) } else { Option<clip.Small>.None }
+        expose(path, bytes, mut m, out, if aim.is_some() { 0 } else { clip.shutter_more(level, had) }, aim, progress)?
     }
-    m.blur = .Some(level)
+    if level != SMALL { m.blur = .Some(level) }
     let blurred = std.sys.Fs.open(frames, .Read)?
     defer std.sys.Fs.close_quiet(move blurred)
     let order = m.order()
@@ -126,8 +143,20 @@ priv fn Reel.take(mut r: Reel, done: Vec<win.Packet>, codec: clip.Codec, start: 
     }
 }
 
+/// How the pictures of `m` fit into `room` bytes beside its sound.
+priv fn small_enough(m: clip.Movie, room: f64) -> clip.Small fails { NoBlur } {
+    let times: Vec<i64> = []
+    let sound: u64 = 0
+    for i in 0..m.streams.len() { for c in m.streams[i].chunks { if i == 0 { for s in c.samples { times.push(s.at) } } else { sound += c.bytes } } }
+    if times.len() < 2 { fail NoBlur { why: "There is no picture in this clip" } }
+    let seconds = (times[times.len() - 1] - times[0]).to_f64() / clip.SECOND.to_f64()
+    // The index takes about twenty bytes for each picture and piece of sound.
+    let rest = room * 0.97 - sound.to_f64() - seconds * 2500.0
+    if clip.small(m.streams[0].width, m.streams[0].height, rate_of(times), seconds, rest) is .Some(a) { a } else { fail NoBlur { why: TOO_LONG } }
+}
+
 /// Puts blurred pictures in the place of the film's own. Their bytes go to `out`.
-priv fn expose(path: str, bytes: u64, mut m: clip.Movie, out: std.os.Fd, shutter: i64, progress: |u64| -> bool) needs { win.Os, std.Unsafe, std.sys.Fs } fails { NoBlur, win.Error, std.sys.IoError } {
+priv fn expose(path: str, bytes: u64, mut m: clip.Movie, out: std.os.Fd, shutter: i64, aim: Option<clip.Small>, progress: |u64| -> bool) needs { win.Os, std.Unsafe, std.sys.Fs } fails { NoBlur, win.Error, std.sys.IoError } {
     let (w, h) = (m.streams[0].width, m.streams[0].height)
     let times: Vec<i64> = []
     for c in m.streams[0].chunks { for s in c.samples { times.push(s.at) } }
@@ -143,72 +172,69 @@ priv fn expose(path: str, bytes: u64, mut m: clip.Movie, out: std.os.Fd, shutter
     let gpu = win.Gpu.open()?
     defer gpu.close()
     gpu.step_back()
-    let codec = m.streams[0].codec
-    let mbps = std.num.clamp(std.num.max(clip.bitrate(w, h, fps, codec, SHARP), had), 2, 150)
-    let first = try { Result<win.Encoder, win.Error>.Ok(win.Encoder.open(gpu, w, h, fps, mbps, codec, 0)?) } catch { win.Error { what, hr } => .Err(win.Error { what, hr }) }
+    // What is sent has to play everywhere.
+    let codec = if aim.is_some() { clip.Codec.H264 } else { m.streams[0].codec }
+    let to = if aim is .Some(a) { a } else { clip.Small { width: w, height: h, fps, kbps: std.num.clamp(std.num.max(clip.bitrate(w, h, fps, codec, SHARP), had), 2, 150) * 1000 } }
+    // Keyframes are large, and small clips have better things to spend their room on.
+    let keys: u32 = if aim.is_some() { 4 } else { 1 }
+    let first = try { Result<win.Encoder, win.Error>.Ok(win.Encoder.open(gpu, to.width, to.height, to.fps, to.kbps, codec, 0, keys)?) } catch { win.Error { what, hr } => .Err(win.Error { what, hr }) }
     // A clip from another computer may be in a format that this one cannot make.
     let encoder = match move first {
         .Ok(e) => e
         .Err(e) => {
             if codec == .H264 { fail e }
             codec = .H264
-            win.Encoder.open(gpu, w, h, fps, std.num.clamp(std.num.max(clip.bitrate(w, h, fps, codec, SHARP), had), 2, 150), codec, 0)?
+            win.Encoder.open(gpu, w, h, fps, std.num.clamp(std.num.max(clip.bitrate(w, h, fps, codec, SHARP), had), 2, 150) * 1000, codec, 0, keys)?
         }
     }
     defer encoder.close()
     let film = win.Film.open(gpu, path, w, h)?
     defer film.close()
-    let blur = win.Blur.open(gpu, w, h, fps, encoder.surfaces(), .Bars)?
+    let blur = win.Blur.open(gpu, w, h, to.width, to.height, to.fps, encoder.surfaces(), .Bars)?
     defer blur.close()
 
     let reel = Reel {}
     // When each picture is shown, from the first on.
     let at: Vec<i64> = []
     let zero: i64 = 0
-    // How far the camera had turned at each of them, as far as the graphics card has been asked.
-    let turned: Vec<(f32, f32)> = []
-    let turns: Vec<(f32, f32, f32)> = []
-    let (before, after) = (half + step * clip.LEEWAY / 100, step * clip.AROUND)
-    let from: u64 = 0
+    // How much of the film is needed ahead, to see how the camera goes on.
+    let ahead = step * 11
     let ended = false
     let k: u64 = 0
     let last: u64 = 0
-    loop {
-        // Everything that says where this picture should have been, or is to be seen while its shutter is open.
-        while !ended && (k >= turned.len() || at[turned.len() - 1] < at[k] + after) {
-            if film.next()? is .Some(t) {
-                if at.len() == 0 { zero = t }
-                let now = t - zero
-                blur.add_film(film, now, (if k < at.len() { at[k] } else { now }) - before)?
-                at.push(now)
-            } else { ended = true }
-            // The last ones may still be in the making.
-            while turns.len() + (if ended { 0 } else { 2 }) < at.len() { turns.push(if turns.len() > 0 { blur.turn(at[turns.len()]) } else { (0.0, 0.0, 0.0) }) }
-            while turned.len() + (if ended { 0 } else { 2 }) < turns.len() {
-                let i = turned.len()
-                let was: (f32, f32) = if i > 0 { turned[i - 1] } else { (0.0, 0.0) }
-                let by: (f32, f32) = if clip.is_turn(turns.view_of(), i) { (turns[i].0, turns[i].1) } else { (0.0, 0.0) }
-                turned.push((was.0 + by.0, was.1 + by.1))
+    // How many pictures the encoder got, and when the next one is due where there are fewer.
+    let sent: u64 = 0
+    let due: i64 = 0
+    let every = clip.SECOND / to.fps.to_i64()
+    while !ended {
+        if film.next()? is .Some(t) {
+            if at.len() == 0 { zero = t }
+            let now = t - zero
+            blur.add_film(film, now, (if k < at.len() { at[k] } else { now }) - half - 2 * step, aim.is_none())?
+            at.push(now)
+        } else { ended = true }
+        while k < at.len() && (ended || at[k] + ahead <= at[at.len() - 1]) {
+            // A little early is on time.
+            if aim.is_none() || at[k] >= due - every / 4 {
+                due = std.num.max(due + every, at[k] + every / 2)
+                settle(mut encoder, mut reel, codec, times[0], out, sent, HELD, 2)?
+                if aim.is_none() { blur.even(at[k], step, true, ended) }
+                if blur.draw(at[k] - half, at[k] + half, step, encoder.next())? { last = encoder.next() }
+                encoder.send(last, at[k], every)?
+                sent += 1
             }
+            k += 1
+            if !progress(std.num.min(k * 100 / times.len(), 99)) { fail NoBlur { why: "Stopped. The clip is as it was." } }
         }
-        if k >= at.len() { break }
-        settle(mut encoder, mut reel, codec, times[0], out, k, HELD, 2)?
-        while at[from] < at[k] - after - step && from < k { from += 1 }
-        let by = clip.evener(at[from..turned.len()], turned[from..turned.len()], at[k], step)
-        // Between these two is what is shown instead.
-        let next = if by > 0 { k + 1 } else { k }
-        let mid = at[k] + clip.whole_part(by, if next < turns.len() { turns[next].2 } else { 1.0 })
-        if blur.draw(mid - half, mid + half, step, encoder.next())? { last = encoder.next() }
-        encoder.send(last, at[k], step)?
-        k += 1
-        if !progress(std.num.min(k * 100 / times.len(), 99)) { fail NoBlur { why: "Stopped. The clip is as it was." } }
     }
     if k != times.len() { fail NoBlur { why: "Could not read all of this clip" } }
-    settle(mut encoder, mut reel, codec, times[0], out, k, SURE, 0)?
+    settle(mut encoder, mut reel, codec, times[0], out, sent, SURE, 0)?
     encoder.drain()
-    settle(mut encoder, mut reel, codec, times[0], out, k, 1, 0)?
+    settle(mut encoder, mut reel, codec, times[0], out, sent, 1, 0)?
     m.streams[0].config = codec.config(reel.params)
     m.streams[0].codec = codec
+    m.streams[0].width = to.width
+    m.streams[0].height = to.height
     m.streams[0].chunks = std.mem.take(mut reel.chunks)
 }
 
@@ -241,9 +267,11 @@ pub fn smear(d: Desk) needs { win.Os, std.Unsafe, std.sys.Fs } {
         let (next, quit) = d.inbox.with { mut i => i.blurring = i.smearing.is_some() && !i.quit; (std.mem.take(mut i.smearing), i.quit) }
         if quit { return }
         let .Some(s) = next else { let _ = win.Api.wait(d.smear, 60_000); continue }
-        let to = blurred_name(s.origin, s.level)
+        // Small is made from the clip itself, whatever it was made from.
+        let from = if s.level == SMALL { s.path.clone() } else { s.origin.clone() }
+        let to = blurred_name(from, s.level)
         let done = try {
-            blur_clip(s.origin, to, s.level, s.had, { n => d.inbox.with { mut i => i.smeared = n; !i.quit && !i.enough } })?
+            blur_clip(from, to, s.level, s.had, { n => d.inbox.with { mut i => i.smeared = n; !i.quit && !i.enough } })?
             Done.Blurred { path: to, origin: s.origin.clone(), level: s.level }
         } catch { NoBlur { why } => .Unblurred(why) }
         let slot = Option<Done>.Some(move done)
@@ -255,6 +283,10 @@ test "a blurred clip is named after what it was made from" {
     for level in 1..4u32 { assert blur_in(blurred_name("C:\\V\\Game\\Game 1.mp4", level)) == ("C:\\V\\Game\\Game 1.mp4", level) }
     assert blurred_name("C:\\a.mp4", 3) == "C:\\a strong blur.mp4" && blurred_name("C:\\a.mp4", 0) == "C:\\a.mp4"
     assert blur_in("C:\\a.mp4") == ("C:\\a.mp4", 0) && blur_in("C:\\a strong blur trim.mp4").1 == 0 && blur_in("").1 == 0
+}
+
+test "a small clip is a clip of its own" {
+    assert blurred_name("C:\\a strong blur.mp4", SMALL) == "C:\\a strong blur small.mp4" && blur_in("C:\\a small.mp4") == ("C:\\a small.mp4", 0)
 }
 
 test "a clip's rate is that of the parts that move" {

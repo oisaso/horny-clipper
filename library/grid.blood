@@ -27,7 +27,7 @@ namespace library
 /// What has a few words about it while the pointer rests on it: buttons whose names alone could be
 /// mistaken for each other, and every setting.
 @derive(Copy, Eq) pub enum Tip {
-    Nothing, Link, Smear, Stable, Edit, CutPart, Silent
+    Nothing, Link, Smear, Optimize, Stable, Edit, CutPart, Silent
     Theme, Colour { slot: clip.Slot }, Cards, Style, Reset, Picture, PictureShown, Tunes, OwnTune
     Hotkey, AddKey, Quality, Height, Shape, Fit, Fps, Mbps, Blur, Codec, Seconds, Display, Size, OpenAfter
     Sound, Microphone, ClipSound, ScreenshotSound, Folder, Notify, Autostart, About, Builds

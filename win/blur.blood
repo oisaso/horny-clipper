@@ -56,6 +56,7 @@ pub struct Blur {
     targets: Vec<u64> = []
     /// The time of the only picture the last one was made of, or -1.
     alone: i64 = -1
+    trail: clip.Trail = clip.Trail {}
     /// Whether the pictures kept know how things moved.
     moves: bool = true
 }
@@ -89,8 +90,8 @@ priv fn Gpu.shader(g: Gpu, code: [u8], slot: u64) -> u64 needs { Os, std.Unsafe 
     out
 }
 
-/// Blurs into `surfaces`, which are `w` by `h`.
-pub fn Blur.open(gpu: Gpu, w: u32, h: u32, fps: u32, surfaces: Vec<u64>, how: clip.Fit) -> Blur needs { Os, std.Unsafe } fails { Error } {
+/// Blurs pictures of `w` by `h` into `surfaces`, which are `out_w` by `out_h`.
+pub fn Blur.open(gpu: Gpu, w: u32, h: u32, out_w: u32, out_h: u32, fps: u32, surfaces: Vec<u64>, how: clip.Fit) -> Blur needs { Os, std.Unsafe } fails { Error } {
     let d = gpu.device
     let scratch = zalloc(512)
     let vertex = gpu.shader(SHADER_WHOLE, ID3D11Device_CreateVertexShader)?
@@ -130,7 +131,7 @@ pub fn Blur.open(gpu: Gpu, w: u32, h: u32, fps: u32, surfaces: Vec<u64>, how: cl
     let numbers: u64 = 0
     ok(Call.out3(method(d, ID3D11Device_CreateBuffer), d, scratch, 0, mut numbers), "CreateBuffer")?
 
-    let out = Scaler.open(gpu, w, h, w, h, fps, true, .Bars)?
+    let out = Scaler.open(gpu, w, h, out_w, out_h, fps, true, .Bars)?
     let targets: Vec<u64> = []
     for t in surfaces { targets.push(out.target(t)?) }
     Blur {
@@ -200,6 +201,7 @@ pub fn Blur.forget(mut b: Blur) {
     for s in b.kept { b.free.push(s) }
     b.kept.clear()
     b.alone = -1
+    b.trail = clip.Trail {}
 }
 
 /// Takes a captured picture. Older ones are let go once a picture that starts at `needed` can do without. Without
@@ -208,6 +210,8 @@ pub fn Blur.add(mut b: Blur, f: Frame, at: i64, needed: i64, moves: bool) needs 
     // Nothing can be made up between one of these and one of those.
     if moves != b.moves { b.forget(); b.moves = moves }
     if !b.wants(at, needed) { return }
+    // Fast displays show more than makes a difference, and each picture kept takes room.
+    if moves && b.kept.len() > 0 && at - b.kept[b.kept.len() - 1].at < clip.SECOND / 100 { return }
     // A picture that fits as it is only has to be copied.
     let same = f.w == b.w && f.h == b.h
     let fits = same || if b.fit is .Some(s) { s.in_w == f.w && s.in_h == f.h } else { false }
@@ -224,40 +228,62 @@ pub fn Blur.add(mut b: Blur, f: Frame, at: i64, needed: i64, moves: bool) needs 
         let _ = Call.i8(method(c, ID3D11DeviceContext_CopySubresourceRegion), c, b.raw.texture, 0, 0, 0, 0, f.texture, 0, b.scratch)
     } else if b.fit is .Some(s) { s.draw(f.texture, b.fit_target)? }
     b.keep(at)?
+    if moves { b.tell(); b.trail.saw(at) }
 }
 
 /// Takes the picture that a film shows now, which must be as large. The graphics card's scaler could turn its
 /// colours too, but nothing waits for that to be done, so now and then a picture would be the one before.
-pub fn Blur.add_film(mut b: Blur, f: Film, at: i64, needed: i64) needs { Os, std.Unsafe } fails { Error } {
+pub fn Blur.add_film(mut b: Blur, f: Film, at: i64, needed: i64, moves: bool) needs { Os, std.Unsafe } fails { Error } {
+    b.moves = moves
     if !b.wants(at, needed) { return }
     let none: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
     b.begin()
     b.pass(.Develop, b.raw, [f.light, f.colours], none, none)
     b.end()
     b.keep(at)?
+    if moves { b.tell(); b.trail.saw(at) }
+}
+
+/// Has the graphics card say how the camera turned to the newest picture, for `Blur.even`.
+priv fn Blur.tell(b: Blur) needs { Os, std.Unsafe } {
     let s = b.kept[b.kept.len() - 1]
     if b.kept.len() < 2 { return }
     b.begin()
-    b.pass(.Torn, b.best[0], [s.moves.read, s.camera.read], none, none)
+    b.pass(.Torn, b.best[0], [s.moves.read, s.camera.read], [0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0])
     b.end()
     let c = b.gpu.context
     let _ = Call.i2(method(c, ID3D11DeviceContext_CopyResource), c, s.told, b.best[0].texture)
 }
 
+/// Works out when the pictures were really of, for a video that has got to `at`. With `waits` it waits for the
+/// graphics card, and with `ended` no more pictures come.
+pub fn Blur.even(mut b: Blur, at: i64, step: i64, waits: bool, ended: bool) needs { Os, std.Unsafe } {
+    let n = b.kept.len()
+    while b.trail.asks() is .Some(of) {
+        // The last ones are still in the making.
+        if waits && !ended && n > 2 && of > b.kept[n - 3].at { break }
+        if b.turn(of, waits) is .Some(turn) { b.trail.heard(turn) } else { break }
+    }
+    b.trail.settle(at, step, ended)
+}
+
 /// How far the camera turned from the picture before to the one of `at`, in pixels, and how much of the picture is
-/// torn between the two, up to 1. Waits for the graphics card, so it is better asked a few pictures later.
-pub fn Blur.turn(b: Blur, at: i64) -> (f32, f32, f32) needs { Os, std.Unsafe } {
+/// torn between the two, up to 1. Nothing when the graphics card is still at it and `waits` is not set.
+priv fn Blur.turn(b: Blur, at: i64, waits: bool) -> Option<(f32, f32, f32)> needs { Os, std.Unsafe } {
     let c = b.gpu.context
     for i in 1..b.kept.len() {
         if b.kept[i].at != at { continue }
         let there = b.kept[i].told
-        if Call.i5(method(c, ID3D11DeviceContext_Map), c, there, 0, 1, 0, b.scratch) < 0 { return (0.0, 0.0, 1.0) }
+        // D3D11_MAP_FLAG_DO_NOT_WAIT, and DXGI_ERROR_WAS_STILL_DRAWING
+        let hr = Call.i5(method(c, ID3D11DeviceContext_Map), c, there, 0, 1, if waits { 0 } else { 0x10_0000 }, b.scratch)
+        if hr.to_u32() == 0x887a_000a { return .None }
+        if hr < 0 { break }
         let bits = rd32(rd64(b.scratch, 0), 0)
         let rest = rd32(rd64(b.scratch, 0), 4)
         let _ = Call.i2(method(c, ID3D11DeviceContext_Unmap), c, there, 0)
-        return (half(bits & 0xffff), half(bits >> 16), half(rest & 0xffff))
+        return .Some((half(bits & 0xffff), half(bits >> 16), half(rest & 0xffff)))
     }
-    (0.0, 0.0, 1.0)
+    .Some((0.0, 0.0, 1.0))
 }
 
 /// A number as the graphics card keeps it in sixteen bits. What is no number is 0.
@@ -352,7 +378,11 @@ pub fn Blur.draw(mut b: Blur, start: i64, end: i64, step: i64, ix: u64) -> bool 
     if start == end || !b.moves {
         let i = match clip.moment(b.times().view_of(), end, b.alone, step) { .Some(i) => i, .None => return false }
         parts.push(clip.Piece { older: i, newer: i, from: 0.0, to: 1.0, weight: 1.0 })
-    } else { parts = clip.pieces(b.times().view_of(), start, end) }
+    } else {
+        let when: Vec<i64> = []
+        for s in b.kept { when.push(b.trail.when(s.at)) }
+        parts = clip.pieces(when.view_of(), start, end)
+    }
     if parts.len() == 0 { return false }
     let alone = b.kept[parts[0].older].at
     for p in parts { if p.older != p.newer || p.older != parts[0].older { alone = -1 } }

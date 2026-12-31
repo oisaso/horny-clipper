@@ -134,7 +134,7 @@ test "words about a setting fit at every edge" {
     let s = filled()
     running(mut s)
     s.page = .Settings
-    for tip in [Tip.Link, .Picture, .PictureShown, .Tunes, .OwnTune, .Smear, .Blur, .Microphone, .Codec, .Seconds, .Display, .Style, .Colour(.Text)] {
+    for tip in [Tip.Link, .Picture, .PictureShown, .Tunes, .OwnTune, .Smear, .Optimize, .Blur, .Microphone, .Codec, .Seconds, .Display, .Style, .Colour(.Text)] {
         for (x, y) in [(2.0f32, 2.0f32), (758.0, 538.0), (380.0, 300.0)] { s.tip = tip; s.tip_x = x; s.tip_y = y; drawn(s, "tip") }
     }
 }
@@ -177,6 +177,8 @@ test "the choice of motion blur is drawn, and one that is being made" {
     drawn(s, "being made")
     s.smear = .None
     drawn(s, "being made, without the question")
+    s.shrinking = true
+    drawn(s, "being made smaller")
 }
 
 test "many games fit, with the others behind a button" {

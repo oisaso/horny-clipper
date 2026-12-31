@@ -28,6 +28,7 @@ You can change every hotkey in Settings, and your games still get the keys. It u
 - **Trim** with the two handles and watch in full screen.
 - **Edit** cuts parts out of the middle or takes the sound away, and saves a new clip at the same quality.
 - **Motion blur** while you record, or added later. It always starts from the original clip, so you can change the strength as often as you like.
+- **Optimize** makes a copy under 20 MB, which Discord takes without Nitro.
 - **Copy link** uploads one clip, up to 200 MB, and puts its link on your clipboard.
 - **Find anything** by game, day, name, length or size, and star your favorites.
 

@@ -1,0 +1,45 @@
+/// Clips small enough to send: how large and how fast the picture of one may be.
+namespace clip
+
+/// What Discord takes from anybody, without Nitro, is 20 MB. A little less, whichever way it counts them.
+pub const SENDABLE: u64 = 19_800_000
+
+/// What a clip is made into; no more than it was.
+@derive(Copy, Eq) pub struct Small { pub width: u32, pub height: u32, pub fps: u32, pub kbps: u32 }
+
+/// Bits for each pixel of each picture. With fewer, movement falls apart into blocks, and a smaller picture looks better.
+priv const ENOUGH: f64 = 0.04
+/// Nobody would want to watch less.
+priv const LEAST: f64 = 350.0
+
+/// How to make `seconds` of a clip fit into `room` bytes; nothing when it is too long. Movement stays smooth for as long as it can.
+pub fn small(w: u32, h: u32, fps: u32, seconds: f64, room: f64) -> Option<Small> {
+    if w == 0 || h == 0 || fps == 0 || seconds <= 0.0 || room <= 0.0 { return .None }
+    let rate = room * 8.0 / seconds / 1000.0
+    if rate < LEAST { return .None }
+    let kbps = std.num.min(rate, 20_000.0).to_u32()
+    let last = Small { width: w, height: h, fps, kbps }
+    for most in [60u32, 30] {
+        for lines in [1440u32, 1080, 720, 540, 480] {
+            // An upright or a small picture counts by its shorter side.
+            let short = std.num.min(w, h)
+            let side = std.num.min(lines, short)
+            last = Small { width: scaled(w, side, short), height: scaled(h, side, short), fps: std.num.min(fps, most), kbps }
+            if rate * 1000.0 >= ENOUGH * last.width.to_f64() * last.height.to_f64() * last.fps.to_f64() { return .Some(last) }
+        }
+    }
+    .Some(last)
+}
+
+priv fn scaled(n: u32, side: u32, short: u32) -> u32 { (n.to_u64() * side.to_u64() / short.to_u64() / 2 * 2).to_u32() }
+
+test "a longer clip gets a smaller picture, and keeps its movement first" {
+    let room = SENDABLE.to_f64() - 1_500_000.0
+    assert small(1920, 1080, 60, 15.0, room) == .Some(Small { width: 1920, height: 1080, fps: 60, kbps: 9760 })
+    let minute = small(1920, 1080, 60, 60.0, room).unwrap_or(Small { width: 0, height: 0, fps: 0, kbps: 0 })
+    assert minute.height == 720 && minute.width == 1280 && minute.fps == 60
+    let two = small(1920, 1080, 60, 120.0, room).unwrap_or(minute)
+    assert two.height == 480 && two.width % 2 == 0 && two.fps == 60
+    assert small(1280, 960, 30, 5.0, room).unwrap_or(minute).height == 960 && small(1080, 1920, 60, 60.0, room).unwrap_or(minute).width == 720
+    assert small(1920, 1080, 60, 1200.0, room).is_none() && small(1920, 1080, 60, 0.0, room).is_none()
+}

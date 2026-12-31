@@ -4,6 +4,8 @@ namespace recorder
 
 /// How often to look at which window is in use.
 priv const LOOK: i64 = clip.SECOND / 4
+/// One keyframe a second: clips start on them.
+priv const KEYS: u32 = 1
 /// How long copying a display may give nothing before the game is recorded like the desktop.
 priv const STUBBORN: i64 = 5 * clip.SECOND
 /// A picture that has not changed is repeated this often, so clips can start anywhere.
@@ -25,9 +27,9 @@ pub fn video_task(s: Shared) needs { win.Os, std.Unsafe } {
     s.control.with { mut c => c.filmed = true }
 }
 
-/// With motion blur the video is this far behind, so the next picture is there to blur towards. The
-/// times in the video are right all the same.
-priv const BEHIND: i64 = clip.SECOND / 25
+/// With motion blur the video is this far behind: it takes the next few pictures, and the graphics card's
+/// word on them, to see how the camera goes on. The times in the video are right all the same.
+priv const BEHIND: i64 = clip.SECOND / 5
 /// How often to fetch pictures meanwhile, so none is lost, and at most how many a second to ask for.
 /// More would not be seen: what is between them is filled in.
 priv const FETCH: i64 = clip.SECOND / 125
@@ -60,7 +62,7 @@ priv fn record(s: Shared) needs { win.Os, std.Unsafe } fails { win.Error } {
     let plan = settings.video(screen_w, screen_h)
     let (w, h) = (plan.width, plan.height)
     let start = win.now()
-    let first = try { Result<win.Encoder, win.Error>.Ok(win.Encoder.open(gpu, w, h, plan.fps, plan.mbps, plan.codec, start)?) } catch { win.Error { what, hr } => .Err(win.Error { what, hr }) }
+    let first = try { Result<win.Encoder, win.Error>.Ok(win.Encoder.open(gpu, w, h, plan.fps, plan.mbps * 1000, plan.codec, start, KEYS)?) } catch { win.Error { what, hr } => .Err(win.Error { what, hr }) }
     // A card that cannot do HEVC or AV1, as settings from another computer may ask, records H.264.
     let encoder = match move first {
         .Ok(e) => e
@@ -68,7 +70,7 @@ priv fn record(s: Shared) needs { win.Os, std.Unsafe } fails { win.Error } {
             if plan.codec == .H264 { fail e }
             let plain = settings.clone()
             plain.set_codec(.H264)
-            win.Encoder.open(gpu, w, h, plan.fps, plain.video(screen_w, screen_h).mbps, .H264, start)?
+            win.Encoder.open(gpu, w, h, plan.fps, plain.video(screen_w, screen_h).mbps * 1000, .H264, start, KEYS)?
         }
     }
     defer encoder.close()
@@ -76,7 +78,7 @@ priv fn record(s: Shared) needs { win.Os, std.Unsafe } fails { win.Error } {
     let step: i64 = clip.SECOND / plan.fps.to_i64()
     let open_for = step * settings.shutter() / 100
     // A card that cannot do it records without.
-    let blur: Option<win.Blur> = if open_for == 0 { .None } else { try { .Some(win.Blur.open(gpu, w, h, plan.fps, encoder.surfaces(), settings.fits())?) } catch { win.Error { .. } => .None } }
+    let blur: Option<win.Blur> = if open_for == 0 { .None } else { try { .Some(win.Blur.open(gpu, w, h, w, h, plan.fps, encoder.surfaces(), settings.fits())?) } catch { win.Error { .. } => .None } }
     let blurs = blur.is_some()
     let behind: i64 = if blurs { BEHIND } else { 0 }
     s.ring.with { mut r => r.reset(clip.Format { width: w, height: h, codec, blur: if blurs { settings.blur } else { 0 } }, settings.seconds.to_i64() * clip.SECOND) }
@@ -216,6 +218,7 @@ priv fn record(s: Shared) needs { win.Os, std.Unsafe } fails { win.Error } {
             if std.mem.take(mut blur) is .Some(open) {
                 let b = move open
                 if plays { off = b.lock(shown - open_for / 2, off, step) }
+                if plays { b.even(shown, step, false, false) }
                 let (opens, shuts) = if plays { (shown - open_for + off, shown + off) } else { (shown, shown) }
                 let trouble = try { if shown > start && b.draw(opens, shuts, step, encoder.next())? { drawn = true }; false } catch { win.Error { .. } => true }
                 blur = .Some(move b)

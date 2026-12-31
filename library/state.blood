@@ -67,6 +67,8 @@ pub enum Msg {
     Silent
     /// Puts the clip on the internet, and its link on the clipboard.
     Link
+    /// Makes a clip small enough for Discord.
+    Optimize
     /// Opens the choice of motion blur for a clip, or closes it. Then what was chosen, and to stop making it.
     Smear
     SmearDone
@@ -371,6 +373,8 @@ pub struct State {
     /// The clip whose motion blur is being chosen, whether one is being made, and how much of it is done.
     pub smear: Option<Smear> = .None
     pub smearing: bool = false
+    /// It is made smaller, not blurred.
+    pub shrinking: bool = false
     pub smeared: u64 = 0
     /// The event whose sound is being chosen.
     pub tuning: u64 = 0
@@ -408,6 +412,9 @@ priv const KEPT: u64 = 48
 pub fn State.folder(s: State) -> str needs { win.Os, std.Unsafe } {
     if s.settings.folder.len() > 0 { s.settings.folder.clone() } else { win.clips_folder() }
 }
+
+/// What is being made of a clip.
+pub fn State.smear_words(s: State) -> str { if s.shrinking { "Optimizing" } else { "Adding motion blur" } }
 
 pub fn State.say(mut s: State, text: str) { s.notice = text.clone(); s.notice_until = s.now + 5 * clip.SECOND }
 
@@ -772,6 +779,21 @@ pub fn State.on(mut s: State, d: Desk, msg: Msg) needs { win.Os, win.Notify, std
             s.smear = .Some(smear_of(targets[0], s.settings.old_blur))
             s.with_open { mut o => o.playing = false; if o.player is .Some(p) { p.play(false) } }
         }
+        .Optimize => if targets.len() == 1 && std.text.ascii_lower_str(targets[0]).ends_with(".mp4") {
+            // How far it is, and a way to stop it.
+            if s.smearing { s.on(d, .Smear); return }
+            let path = targets[0].clone()
+            let size = try { std.sys.Fs.stat(path)?.len } catch { std.sys.IoError { .. } => 0 }
+            if size <= clip.SENDABLE { s.say("Already ${size_name(size)}, small enough for Discord"); return }
+            let to = blurred_name(path, SMALL)
+            if try { std.sys.Fs.exists(to)? } catch { std.sys.IoError { .. } => false } { s.open_file(d, to); return }
+            d.blur(Smear { path: path.clone(), origin: blur_in(path).0, level: SMALL })
+            s.smearing = true
+            s.shrinking = true
+            s.smeared = 0
+            s.waiting += 1
+            s.say(s.smear_words())
+        }
         .SmearDone => s.smear = .None
         .NoMoreBlur => { s.smear = .None; d.inbox.with { mut i => i.enough = true } }
         .Blurred(level) => if std.mem.take(mut s.smear) is .Some(now) {
@@ -786,9 +808,10 @@ pub fn State.on(mut s: State, d: Desk, msg: Msg) needs { win.Os, win.Notify, std
             if there { if s.open is .Some(o) { if o.item.path == to { s.open_file(d, want.origin) } } }
             d.blur(move want)
             s.smearing = true
+            s.shrinking = false
             s.smeared = 0
             s.waiting += 1
-            s.say("Adding motion blur")
+            s.say(s.smear_words())
         }
         .RecordSharp => {
             s.smear = .None
@@ -1165,7 +1188,7 @@ pub fn State.tick(mut s: State, d: Desk) needs { win.Os, win.Notify, std.Unsafe,
     if s.linking.len() > 0 && sent != s.sent { s.sent = sent; s.say(if sent < 100 { "Making a link, ${sent}%" } else { "Almost there" }); s.dirty = true }
     // For as long as it takes.
     if s.linking.len() > 0 { s.notice_until = s.now + 5 * clip.SECOND }
-    if s.smearing && smeared != s.smeared { s.smeared = smeared; if s.linking.len() == 0 { s.say("Adding motion blur, ${smeared}%") }; s.dirty = true }
+    if s.smearing && smeared != s.smeared { s.smeared = smeared; if s.linking.len() == 0 { s.say("${s.smear_words()}, ${smeared}%") }; s.dirty = true }
     if s.smearing { s.notice_until = s.now + 5 * clip.SECOND }
     for r in move done { s.take(d, move r) }
     if s.page == .Clips && s.asked != .Some((s.seen.first, s.seen.end)) { s.want_thumbs(d) }
@@ -1293,7 +1316,10 @@ priv fn State.take(mut s: State, d: Desk, move done: Done) needs { win.Os, win.N
             // Whoever still looks at the clip sees what it became.
             let here = if s.open is .Some(o) { blur_in(o.item.path).0 == origin && s.naming.is_none() && s.doomed.len() == 0 && !o.trimming } else { false }
             if here { let full = s.full; s.open_file(d, path); s.set_full(full) }
-            s.say("Saved with ${std.text.ascii_lower_str(BLURS[level.to_u64()])} blur, as a new clip")
+            if level == SMALL {
+                let size = try { std.sys.Fs.stat(path)?.len } catch { std.sys.IoError { .. } => 0 }
+                s.say("Saved as a new clip, ${size_name(size)} for Discord")
+            } else { s.say("Saved with ${std.text.ascii_lower_str(BLURS[level.to_u64()])} blur, as a new clip") }
             s.rescan(d)
         }
         .Tuned { event, name } => if event < s.settings.own_sounds.len() {

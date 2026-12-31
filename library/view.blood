@@ -114,6 +114,7 @@ priv fn words_about(tip: Tip) -> str {
     match tip {
         .Nothing => ""
         .Link => "Uploads this to catbox.moe and copies the link. Anyone who has it can watch, and it cannot be taken back. Press again to stop it on the way."
+        .Optimize => "Makes a copy that is under 20 MB, so you can send it on Discord without Nitro. The longer the clip, the smaller its picture. This clip stays as it is."
         .Smear => "Adds motion blur to this clip, or changes how strong it is. The clip as it was recorded stays. Performance: ${SMEAR_COST}"
         .Edit => "Trim the clip, cut parts out of it or take its sound away. It is saved as a new clip, at the same quality."
         .CutPart => "Press it where the part starts, move on, and press it again where it ends. Clips can only be joined about once a second, so up to a second more can stay."
@@ -280,7 +281,7 @@ priv fn ask_news(p: Ink, mut v: ui.View<Msg>) {
 priv fn smears(s: State, m: Smear, mut v: ui.View<Msg>) {
     let p = s.ink
     let quiet = v.style(text_style(13.0, ui.FACE_REGULAR, p.muted))
-    question(p, mut v, if s.smearing { "Adding motion blur, ${s.smeared}%" } else { "Motion blur" }, .SmearDone) { mut v =>
+    question(p, mut v, if s.smearing { "${s.smear_words()}, ${s.smeared}%" } else { "Motion blur" }, .SmearDone) { mut v =>
         if s.smearing {
             v.text("why", "It goes on while you do something else here. Closing the window stops it.", quiet)
             v.row("answers", ui.Box { gap: 8.0, align: .Center }) { mut v =>
@@ -309,6 +310,8 @@ priv fn smears(s: State, m: Smear, mut v: ui.View<Msg>) {
 priv const LINK: str = "\u{e71b}"
 /// Lines of something fast.
 priv const SMEAR: str = "\u{ec4a}"
+/// A folder pressed together.
+priv const PACK: str = "\u{f012}"
 priv const MENU_W: f32 = 210.0
 priv const MENU_ROW: f32 = 32.0
 
@@ -323,13 +326,14 @@ priv fn menu(s: State, m: Menu, mut v: ui.View<Msg>) {
     let stars = !targets.any({ q => !s.starred.contains(q) })
     let dev = s.mine.is_some()
     let video = s.items[m.index].video
-    let rows: f32 = (if n > 1 { 3.0 } else if video { 8.0 } else { 7.0 }) + (if dev { 1.0 } else { 0.0 })
+    let rows: f32 = (if n > 1 { 3.0 } else if video { 9.0 } else { 7.0 }) + (if dev { 1.0 } else { 0.0 })
     popover(p, mut v, "menu", m.x, m.y, MENU_W, rows * MENU_ROW + 12.0, .CloseMenu) { mut v =>
         if n == 1 { menu_row(p, mut v, "open", "Open", "play.fill", false, .Open(m.index)) }
         menu_row(p, mut v, "select", if chosen { "Deselect" } else { "Select" }, "checkmark", false, .Toggle(m.index))
         menu_row(p, mut v, "star", if stars { "Remove from favorites" } else { "Add to favorites" }, if stars { "star.fill" } else { "star" }, false, .StarThese)
         if n == 1 { menu_row(p, mut v, "rename", "Rename", "pencil", false, .Rename) }
         if n == 1 && video { menu_row(p, mut v, "blur", "Motion blur", SMEAR, false, .Smear) }
+        if n == 1 && video { menu_row(p, mut v, "small", "Optimize for Discord", PACK, false, .Optimize) }
         if n == 1 { menu_row(p, mut v, "link", s.link_words(path), LINK, false, .Link) }
         if n == 1 { menu_row(p, mut v, "show", "Show in folder", "folder", false, .Reveal) }
         menu_row(p, mut v, "delete", if n > 1 { "Delete ${n} files" } else { "Delete" }, "trash", true, .Delete)
@@ -662,20 +666,25 @@ priv fn opened(s: State, o: Opened, mut v: ui.View<Msg>) -> (Tip, (f32, f32)) {
             }
             // The words of a trim need the room.
             if o.item.video {
-                let label = if s.smearing { "Blur ${s.smeared}%" } else { "Motion blur" }
+                let label = if s.smearing && !s.shrinking { "Blur ${s.smeared}%" } else { "Motion blur" }
                 tip = tip.or(tipped(mut v, "blur", .Smear) { mut v =>
                     if narrow { glyph_button(p, mut v, "blur", label, SMEAR, .Smear) } else { button(p, mut v, "blur", label, .Glass, .Smear) }
+                })
+            }
+            if o.item.video {
+                let label = if !(s.smearing && s.shrinking) { "Optimize" } else if narrow { "${s.smeared}%" } else { "Optimizing ${s.smeared}%" }
+                tip = tip.or(tipped(mut v, "small", .Optimize) { mut v =>
+                    if narrow && trimmed { glyph_button(p, mut v, "small", label, PACK, .Optimize) } else { button(p, mut v, "small", label, .Glass, .Optimize) }
                 })
             }
             tip = tip.or(tipped(mut v, "link", .Link) { mut v =>
                 let label = s.link_words(o.item.path)
                 if narrow { glyph_button(p, mut v, "link", label, LINK, .Link) } else { button(p, mut v, "link", label, .Glass, .Link) }
             })
+            icon_button(p, mut v, "show", "Show in folder", "folder", .Reveal)
             if narrow {
-                icon_button(p, mut v, "show", "Show in folder", "folder", .Reveal)
                 face_button(p, mut v, "delete", "Delete", .Delete) { mut v => v.system_symbol("icon", "trash", 16.0, 14.0, ui.FACE_MEDIUM, ui.IconTint.Color { color: p.danger }) }
             } else {
-                button(p, mut v, "show", "Show in folder", .Glass, .Reveal)
                 button(p, mut v, "delete", "Delete", .Danger, .Delete)
             }
         }
