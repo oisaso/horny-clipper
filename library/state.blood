@@ -7,7 +7,7 @@ namespace library
 @derive(Copy, Eq) pub enum Change {
     /// Low, medium, high, or 3 to choose everything.
     Quality { v: u32 }
-    Seconds { v: u32 }, Height { v: u32 }, Fps { v: u32 }, Mbps { v: u32 }, Blur { v: u32 }, Codec { v: clip.Codec }, OpenAfter, Notify
+    Seconds { v: u32 }, Height { v: u32 }, Shape { v: u32 }, Fit { v: u32 }, Fps { v: u32 }, Mbps { v: u32 }, Blur { v: u32 }, Codec { v: clip.Codec }, OpenAfter, Notify
     Sound, Microphone, ClipSound, ScreenshotSound, ClipVolume { v: u32 }, ScreenshotVolume { v: u32 }, Autostart, Builds,
     /// What a hotkey does: the length of a clip, 0 for a screenshot, `RECORD` or `MARK`.
     KeyDoes { index: u64, seconds: u32 }, KeyGone { index: u64 }, Display { v: u32 }
@@ -815,7 +815,9 @@ pub fn State.on(mut s: State, d: Desk, msg: Msg) needs { win.Os, win.Notify, std
                 .OpenAfter => { s.settings.open_after = !s.settings.open_after; s.settings.open_after_asked = true }
                 .Notify => { s.settings.notify = !s.settings.notify; s.settings.notify_asked = true }
                 .Seconds(v) => s.settings.seconds = v
-                .Height(v) => s.settings.height = v
+                .Height(v) => { s.settings.use_preset(.Custom, s.screen_h); s.settings.height = v }
+                .Shape(v) => s.settings.shape = v
+                .Fit(v) => s.settings.fit = v
                 .Fps(v) => s.settings.fps = v
                 .Mbps(v) => s.settings.mbps = v
                 .Blur(v) => s.settings.blur = v

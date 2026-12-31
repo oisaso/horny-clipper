@@ -135,7 +135,9 @@ priv fn words_about(tip: Tip) -> str {
         .Hotkey => "Click the keys to change them, then pick what they do."
         .AddKey => "Adds keys that save a clip, take a screenshot, record or set a marker."
         .Quality => "Higher looks sharper and makes larger files. Custom lets you set each part."
-        .Height => "How many lines the video has. Never more than your display."
+        .Height => "How many lines the video has. Never more than your display. Picking one sets the quality to Custom."
+        .Shape => "The shape of your clips. A 1080p clip in 4:3 is 1440 by 1080."
+        .Fit => "For a game or screen with another shape than your clips. Stretch fills the clip, as stretched resolutions do. Crop fills it too, but cuts off the edges."
         .Fps => "More frames look smoother and work the graphics card harder."
         .Mbps => "How much data a second of video gets. Higher is sharper and larger."
         .Blur => "Smooths fast movement in game clips. Performance: uses extra graphics power while you play, so a game that already maxes out your card can lose frames. Off costs nothing."
@@ -888,11 +890,13 @@ priv fn quality(s: State, mut v: ui.View<Msg>) -> Tip {
     tip = told(mut v, "quality", 44.0, .Quality) { mut v => v.row("row", ui.Box { align: .Center, h: .Fill, gap: 14.0, pad: ROW }) { mut v =>
         v.text("title", "Quality", v.style(text_style(13.5, ui.FACE_REGULAR, p.text)))
         v.space()
-        v.text("means", "${plan.height}p \u{b7} ${plan.fps} fps \u{b7} ${plan.mbps} Mbps", v.style(text_style(12.5, ui.FACE_REGULAR, p.subtle)))
+        v.text("means", "${plan.width} \u{d7} ${plan.height} \u{b7} ${plan.fps} fps \u{b7} ${plan.mbps} Mbps", v.style(text_style(12.5, ui.FACE_REGULAR, p.subtle)))
         chips(p, mut v, ["Low", "Medium", "High", "Custom"], now.to_u64(), { i => .Set(.Quality(i.to_u32())) })
     } }
+    tip = tip.or(choices(p, mut v, "height", .Height, "Resolution", ["720p", "1080p", "1440p", "4K", "Same as display"], [720, 1080, 1440, 2160, 0], c.lines(s.screen_h), { n => .Height(n) }))
+    tip = tip.or(choices(p, mut v, "shape", .Shape, "Shape", ["Same as display", "16:9", "16:10", "4:3"], [0, 1, 2, 3], c.shape, { n => .Shape(n) }))
+    tip = tip.or(choices(p, mut v, "fit", .Fit, "If the screen has another shape", ["Black bars", "Stretch", "Crop"], [0, 1, 2], c.fit, { n => .Fit(n) }))
     if now == 3 {
-        tip = tip.or(choices(p, mut v, "height", .Height, "Resolution", ["720p", "1080p", "1440p", "4K", "Same as display"], [720, 1080, 1440, 2160, 0], c.height, { n => .Height(n) }))
         tip = tip.or(choices(p, mut v, "fps", .Fps, "Frames per second", ["30", "60", "120"], [30, 60, 120], c.fps, { n => .Fps(n) }))
         tip = tip.or(choices(p, mut v, "mbps", .Mbps, "Bitrate in Mbps, which sets the size", ["Auto", "8", "15", "30", "50", "80", "120"], [0, 8, 15, 30, 50, 80, 120], c.mbps, { n => .Mbps(n) }))
     }

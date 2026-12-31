@@ -50,6 +50,7 @@ pub struct Blur {
     /// Fits a source into the raw picture, and the size of that source.
     fit: Option<Scaler> = .None
     fit_target: u64 = 0
+    how: clip.Fit
     /// Turns the finished picture into the encoder's colours.
     out: Scaler
     targets: Vec<u64> = []
@@ -89,7 +90,7 @@ priv fn Gpu.shader(g: Gpu, code: [u8], slot: u64) -> u64 needs { Os, std.Unsafe 
 }
 
 /// Blurs into `surfaces`, which are `w` by `h`.
-pub fn Blur.open(gpu: Gpu, w: u32, h: u32, fps: u32, surfaces: Vec<u64>) -> Blur needs { Os, std.Unsafe } fails { Error } {
+pub fn Blur.open(gpu: Gpu, w: u32, h: u32, fps: u32, surfaces: Vec<u64>, how: clip.Fit) -> Blur needs { Os, std.Unsafe } fails { Error } {
     let d = gpu.device
     let scratch = zalloc(512)
     let vertex = gpu.shader(SHADER_WHOLE, ID3D11Device_CreateVertexShader)?
@@ -129,11 +130,11 @@ pub fn Blur.open(gpu: Gpu, w: u32, h: u32, fps: u32, surfaces: Vec<u64>) -> Blur
     let numbers: u64 = 0
     ok(Call.out3(method(d, ID3D11Device_CreateBuffer), d, scratch, 0, mut numbers), "CreateBuffer")?
 
-    let out = Scaler.open(gpu, w, h, w, h, fps, true)?
+    let out = Scaler.open(gpu, w, h, w, h, fps, true, .Bars)?
     let targets: Vec<u64> = []
     for t in surfaces { targets.push(out.target(t)?) }
     Blur {
-        gpu, w, h, vertex, shaders, sampler, adder, numbers, scratch, out, targets
+        gpu, w, h, vertex, shaders, sampler, adder, numbers, scratch, out, targets, how
         raw: gpu.sheet(w, h, FORMAT_BGRA)?
         sum: gpu.sheet(w, h, RGBA16F)?
         done: gpu.sheet(w, h, FORMAT_BGRA)?
@@ -212,7 +213,7 @@ pub fn Blur.add(mut b: Blur, f: Frame, at: i64, needed: i64, moves: bool) needs 
     let fits = same || if b.fit is .Some(s) { s.in_w == f.w && s.in_h == f.h } else { false }
     if !fits {
         b.drop_fit()
-        let s = Scaler.open(b.gpu, f.w, f.h, b.w, b.h, 60, false)?
+        let s = Scaler.open(b.gpu, f.w, f.h, b.w, b.h, 60, false, b.how)?
         b.fit = .Some(s)
         b.fit_target = s.target(b.raw.texture)?
     }

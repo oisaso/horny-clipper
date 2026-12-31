@@ -158,7 +158,7 @@ priv fn expose(path: str, bytes: u64, mut m: clip.Movie, out: std.os.Fd, shutter
     defer encoder.close()
     let film = win.Film.open(gpu, path, w, h)?
     defer film.close()
-    let blur = win.Blur.open(gpu, w, h, fps, encoder.surfaces())?
+    let blur = win.Blur.open(gpu, w, h, fps, encoder.surfaces(), .Bars)?
     defer blur.close()
 
     let reel = Reel {}

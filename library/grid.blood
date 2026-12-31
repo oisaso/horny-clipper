@@ -29,7 +29,7 @@ namespace library
 @derive(Copy, Eq) pub enum Tip {
     Nothing, Link, Smear, Stable
     Theme, Colour { slot: clip.Slot }, Cards, Style, Reset, Picture, PictureShown, Tunes, OwnTune
-    Hotkey, AddKey, Quality, Height, Fps, Mbps, Blur, Codec, Seconds, Display, Size, OpenAfter
+    Hotkey, AddKey, Quality, Height, Shape, Fit, Fps, Mbps, Blur, Codec, Seconds, Display, Size, OpenAfter
     Sound, Microphone, ClipSound, ScreenshotSound, Folder, Notify, Autostart, About, Builds
 }
 

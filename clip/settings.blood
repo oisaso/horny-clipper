@@ -9,6 +9,9 @@ pub struct Settings {
     pub quality: u32 = 2
     /// Lines of video, or 0 for the display's own size.
     pub height: u32 = 1080
+    /// The shape of the video, one of `SHAPES`, and what is done with a screen of another: see `Fit`.
+    pub shape: u32 = 0
+    pub fit: u32 = 0
     pub fps: u32 = 60
     /// Megabits per second at most, or 0 to work it out; still pictures use far less.
     pub mbps: u32 = 15
@@ -176,6 +179,9 @@ pub fn Settings.use_preset(mut s: Settings, preset: Preset, display_h: u32) {
     s.quality = match preset { .Low => 0, .Medium => 1, .High => 2, .Custom => 3 }
 }
 
+/// Lines of video as they were picked or the preset has them, 0 for the display's own.
+pub fn Settings.lines(s: Settings, display_h: u32) -> u32 { s.plan(display_h).0 }
+
 /// Lines (0 for the display's own), frames per second, and how sharp.
 priv fn Settings.plan(s: Settings, display_h: u32) -> (u32, u32, f64) {
     match s.preset() {
@@ -189,7 +195,7 @@ priv fn Settings.plan(s: Settings, display_h: u32) -> (u32, u32, f64) {
 /// What to record on a display of this size.
 pub fn Settings.video(s: Settings, display_w: u32, display_h: u32) -> Video {
     let (lines, fps, sharp) = s.plan(display_h)
-    let (width, height) = fit(lines, display_w, display_h)
+    let (width, height) = shaped(fit(lines, display_w, display_h), s.shape)
     let codec = s.codec()
     let mbps = if s.preset() == .Custom && s.mbps > 0 { s.mbps } else { bitrate(width, height, fps, codec, sharp) }
     Video { width, height, fps, mbps, codec }
@@ -235,6 +241,8 @@ pub fn Settings.read(text: str) -> Settings {
     }
     s.quality = std.num.min(s.quality, 3)
     s.seconds = std.num.clamp(s.seconds, 10, 600)
+    s.shape = std.num.min(s.shape, SHAPES.len().to_u32() - 1)
+    s.fit = std.num.min(s.fit, 2)
     s.fps = std.num.clamp(s.fps, 15, 120)
     s.blur = std.num.min(s.blur, 3)
     s.old_blur = if text.contains("\"old_blur\":") { std.num.min(s.old_blur, 3) } else { s.blur }
@@ -272,6 +280,36 @@ priv fn fit(lines: u32, display_w: u32, display_h: u32) -> (u32, u32) {
     if lines == 0 || lines >= display_h { return (display_w & 0xffff_fffe, display_h & 0xffff_fffe) }
     let w = (display_w.to_u64() * lines.to_u64() / display_h.to_u64()).to_u32()
     ((w + 1) & 0xffff_fffe, lines & 0xffff_fffe)
+}
+
+/// The shapes a video can have. The first is the display's own.
+pub const SHAPES: [(u32, u32); 4] = [(0, 0), (16, 9), (16, 10), (4, 3)]
+
+/// `size` with as many lines in one of `SHAPES`. On a display that stands upright that would be far wider than it is.
+priv fn shaped(size: (u32, u32), shape: u32) -> (u32, u32) {
+    let (a, b) = SHAPES[shape]
+    if a == 0 { return size }
+    let w = std.num.min(size.1 * a / b, size.0 * 3 / 2)
+    ((w + 1) & 0xffff_fffe, (w * b + a / 2) / a & 0xffff_fffe)
+}
+
+/// What to do with a screen that has another shape than the video: leave bars beside it, pull it to the edges,
+/// or fill the video and leave out what is over.
+@derive(Copy, Eq) pub enum Fit { Bars, Stretch, Crop }
+
+pub fn Settings.fits(s: Settings) -> Fit { match s.fit { 1 => .Stretch, 2 => .Crop, _ => .Bars } }
+
+test "a video has the shape that was picked" {
+    let s = Settings { quality: 3, height: 1080, shape: 3 }
+    assert s.video(1920, 1080).width == 1440 && s.video(1920, 1080).height == 1080
+    s.shape = 1
+    // A game that made the display 4:3, a wide display, and one that stands upright.
+    let (a, b, c) = (s.video(1280, 960), s.video(3440, 1440), s.video(1080, 1920))
+    assert (a.width, a.height) == (1706, 960) && (b.width, b.height) == (1920, 1080) && c.width <= 1620 && c.height < 1000
+    s.shape = 0
+    assert s.video(1280, 960).width == 1280 && s.fits() == .Bars
+    let odd = Settings.read("{\"shape\":9,\"fit\":9}")
+    assert odd.shape == 3 && odd.fits() == .Crop && Settings.read("{}").shape == 0
 }
 
 /// What a clip takes in a busy game, in megabytes, with sound. Encoders spend all they are given,

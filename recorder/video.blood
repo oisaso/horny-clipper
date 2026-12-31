@@ -76,7 +76,7 @@ priv fn record(s: Shared) needs { win.Os, std.Unsafe } fails { win.Error } {
     let step: i64 = clip.SECOND / plan.fps.to_i64()
     let open_for = step * settings.shutter() / 100
     // A card that cannot do it records without.
-    let blur: Option<win.Blur> = if open_for == 0 { .None } else { try { .Some(win.Blur.open(gpu, w, h, plan.fps, encoder.surfaces())?) } catch { win.Error { .. } => .None } }
+    let blur: Option<win.Blur> = if open_for == 0 { .None } else { try { .Some(win.Blur.open(gpu, w, h, plan.fps, encoder.surfaces(), settings.fits())?) } catch { win.Error { .. } => .None } }
     let blurs = blur.is_some()
     let behind: i64 = if blurs { BEHIND } else { 0 }
     s.ring.with { mut r => r.reset(clip.Format { width: w, height: h, codec, blur: if blurs { settings.blur } else { 0 } }, settings.seconds.to_i64() * clip.SECOND) }
@@ -194,7 +194,7 @@ priv fn record(s: Shared) needs { win.Os, std.Unsafe } fails { win.Error } {
                     let trouble = try {
                         if !fits {
                             i.drop_scaler()
-                            let sc = win.Scaler.open(gpu, f.w, f.h, w, h, plan.fps, true)?
+                            let sc = win.Scaler.open(gpu, f.w, f.h, w, h, plan.fps, true, settings.fits())?
                             for t in encoder.surfaces() { i.targets.push(sc.target(t)?) }
                             i.scaler = .Some(sc)
                         }
