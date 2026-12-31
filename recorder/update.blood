@@ -69,7 +69,7 @@ pub fn Updates.due(mut u: Updates, s: Shared) -> bool needs { win.Os, std.Unsafe
         return u.go()
     }
     u.closing = 0
-    if !unnoticed(doing) || win.look_at(win.Api.foreground_window()).game.is_some() { return false }
+    if !unnoticed(doing) || win.look_at(win.Api.foreground_window(), win.Seen { hwnd: 0, monitor: 0 }).game.is_some() { return false }
     // Before anything closes for it.
     if u.found is .Some(r) {
         if !win.is_package("${win.updates_folder()}\\${r.file}", r) { let _ = note(r.version); u.found = .None; return false }

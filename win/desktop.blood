@@ -10,6 +10,10 @@ pub struct Seen {
     /// Whether it fills its display. A game that does, borderless ones too, may be shown past the part of
     /// Windows that draws over it.
     pub alone: bool = false
+    /// Its program, whether Windows lists that as a game, and when that was looked up.
+    path: str = ""
+    listed: bool = false
+    asked: i64 = 0
 }
 
 /// The program that owns `hwnd`, as a full path; empty when Windows will not say.
@@ -111,14 +115,25 @@ pub fn registry_text(key: str, name: str) -> str needs { Os } {
     narrow(data.view_of())
 }
 
-/// Describes the window `hwnd`.
-pub fn look_at(hwnd: u64) -> Seen needs { Os, std.Unsafe } {
+/// Windows' list is long and slow to go through, and new games get into it rarely.
+priv const LIST_KEEPS: i64 = 15 * clip.SECOND
+
+/// Describes the window `hwnd`. `before` is what was seen last: the same program is not looked up anew.
+pub fn look_at(hwnd: u64, before: Seen) -> Seen needs { Os, std.Unsafe } {
     let monitor = Api.monitor_from_window(hwnd, 2)
     let path = window_program(hwnd)
     let seen = Seen { hwnd, monitor }
     if path.len() == 0 { return move seen }
     let fills = fills_display(hwnd, monitor)
-    seen.game = clip.game_name(path, window_title(hwnd), listed_as_game(path), fills)
+    if path == before.path && now() - before.asked < LIST_KEEPS {
+        seen.listed = before.listed
+        seen.asked = before.asked
+    } else {
+        seen.listed = listed_as_game(path)
+        seen.asked = now()
+    }
+    seen.game = clip.game_name(path, window_title(hwnd), seen.listed, fills)
+    seen.path = path
     seen.alone = fills
     move seen
 }

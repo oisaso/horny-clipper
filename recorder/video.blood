@@ -140,7 +140,7 @@ priv fn record(s: Shared) needs { win.Os, std.Unsafe } fails { win.Error } {
                 if again || stop { break }
                 let front = win.Api.foreground_window()
                 // Windows change size and title, so look again now and then even at the same one.
-                if front != 0 && (front != seen.hwnd || at - examined > 2 * clip.SECOND) { seen = win.look_at(front); examined = at }
+                if front != 0 && (front != seen.hwnd || at - examined > 2 * clip.SECOND) { seen = win.look_at(front, seen); examined = at }
                 let there = if chooser.game is .Some(g) { win.Api.is_window(g.hwnd) != 0 && win.Api.is_iconic(g.hwnd) == 0 } else { false }
                 let fixed = if settings.display == 0 { 0 } else { win.monitor_number(gpu, settings.display) }
                 if front != 0 { chooser.update(at, seen, there, fixed) }

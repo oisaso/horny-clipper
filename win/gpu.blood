@@ -86,7 +86,7 @@ pub struct Scaler { gpu: Gpu, enumerator: u64, processor: u64, pub in_w: u32, pu
 
 /// `yuv` output is BT.709 limited range, for the encoder; otherwise RGB, for the screen.
 pub fn Scaler.open(gpu: Gpu, in_w: u32, in_h: u32, out_w: u32, out_h: u32, fps: u32, yuv: bool, how: clip.Fit) -> Scaler needs { Os, std.Unsafe } fails { Error } {
-    let scratch = zalloc(128)
+    let scratch = zalloc(VIEWS + 16 * KEPT_VIEWS + 8)
     let fields: [u32; 10] = [0, fps, 1, in_w, in_h, fps, 1, out_w, out_h, 1]
     for i in 0..10u64 { wr32(scratch, i * 4, fields[i]) }
     let vd = gpu.video_device
@@ -167,23 +167,41 @@ pub fn Scaler.target(s: Scaler, texture: u64) -> u64 needs { Os, std.Unsafe } fa
     view_
 }
 
+/// Where in `scratch` the views of the textures drawn last are, each after its texture, and then which of
+/// them goes next. Pictures come in the same few textures, and making a view costs more than drawing.
+priv const VIEWS: u64 = 128
+priv const KEPT_VIEWS: u64 = 4
+
+priv fn Scaler.view(s: Scaler, texture: u64) -> u64 needs { Os, std.Unsafe } fails { Error } {
+    let d = s.scratch
+    // A view holds on to its texture, so no other can have the same address.
+    for i in 0..KEPT_VIEWS { if rd64(d, VIEWS + i * 16) == texture { return rd64(d, VIEWS + i * 16 + 8) } }
+    for i in 0..4u64 { wr32(d, i * 4, if i == 1 { 1 } else { 0 }) }
+    let view: u64 = 0
+    let vd = s.gpu.video_device
+    ok(Call.out4(method(vd, ID3D11VideoDevice_CreateVideoProcessorInputView), vd, texture, s.enumerator, d, mut view), "CreateVideoProcessorInputView")?
+    let next = rd64(d, VIEWS + 16 * KEPT_VIEWS)
+    let at = VIEWS + next * 16
+    release(rd64(d, at + 8))
+    wr64(d, at, texture)
+    wr64(d, at + 8, view)
+    wr64(d, VIEWS + 16 * KEPT_VIEWS, (next + 1) % KEPT_VIEWS)
+    view
+}
+
 /// Draws `texture` to `target`, a view from `Scaler.target`.
 pub fn Scaler.draw(s: Scaler, texture: u64, target: u64) needs { Os, std.Unsafe } fails { Error } {
     let d = s.scratch
-    for i in 0..4u64 { wr32(d, i * 4, if i == 1 { 1 } else { 0 }) }
-    let input: u64 = 0
-    let vd = s.gpu.video_device
     let vc = s.gpu.video_context
-    ok(Call.out4(method(vd, ID3D11VideoDevice_CreateVideoProcessorInputView), vd, texture, s.enumerator, d, mut input), "CreateVideoProcessorInputView")?
+    let input = s.view(texture)?
     for i in 0..9u64 { wr64(d, i * 8, 0) }
     wr32(d, 0, 1)
     wr64(d, D3D11_VIDEO_PROCESSOR_STREAM_pInputSurface, input)
-    let hr = Call.i5(method(vc, ID3D11VideoContext_VideoProcessorBlt), vc, s.processor, target, 0, 1, d)
-    release(input)
-    ok(hr, "VideoProcessorBlt")?
+    ok(Call.i5(method(vc, ID3D11VideoContext_VideoProcessorBlt), vc, s.processor, target, 0, 1, d), "VideoProcessorBlt")?
 }
 
 pub fn Scaler.close(s: Scaler) needs { Os, std.Unsafe } {
+    for i in 0..KEPT_VIEWS { release(rd64(s.scratch, VIEWS + i * 16 + 8)) }
     release(s.processor)
     release(s.enumerator)
     Api.mem_free(s.scratch)

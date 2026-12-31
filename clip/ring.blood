@@ -13,9 +13,18 @@ pub struct Track { pub blocks: std.VecDeque<Block> = std.VecDeque.new(), pub fir
 
 pub fn Track.push(mut t: Track, at: i64, starts_block: bool, bytes: [u8]) {
     if starts_block || t.blocks.is_empty() {
-        // Close to the last block's size, so the new one neither regrows often nor wastes much.
-        let guess = if t.blocks.back() is .Some(b) { b.data.len() + b.data.len() / 8 } else { bytes.len() * 4 }
-        t.blocks.push_back(Block { start: at, data: Vec.with_capacity(guess) })
+        // All blocks grow in the same buffer, and a finished one keeps a copy of just its size: a buffer
+        // that has grown is up to twice what is in it, for as long as the block is kept.
+        let room: Vec<u8> = []
+        if t.blocks.pop_back() is .Some(b) {
+            let full = b
+            room = std.mem.take(mut full.data)
+            full.data = Vec.with_capacity(room.len())
+            full.data.push_bytes(room)
+            t.blocks.push_back(move full)
+        }
+        room.clear()
+        t.blocks.push_back(Block { start: at, data: move room })
     }
     if t.blocks.pop_back() is .Some(b) {
         let block = b
@@ -189,4 +198,16 @@ test "what a clip needs outlives the window until every clip is written" {
     r.written()
     r.push_video(10 * SECOND, true, b"a")
     assert r.video.first == 9
+}
+
+test "blocks that grow in one buffer keep their own bytes" {
+    let t = Track {}
+    for i in 0..5u64 { for k in 0..3u64 { t.push((i * 3 + k).to_i64(), k == 0, Vec.filled(100 * (5 - i) + k, (i * 3 + k).to_u8())) } }
+    for i in 0..5u64 {
+        let size = 100 * (5 - i)
+        if t.blocks.get(i) is .Some(b) {
+            assert b.data.len() == size * 3 + 3
+            assert b.data[0].to_u64() == i * 3 && b.data[size].to_u64() == i * 3 + 1 && b.data[size * 3 + 2].to_u64() == i * 3 + 2
+        } else { assert false }
+    }
 }
