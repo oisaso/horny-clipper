@@ -15,6 +15,8 @@ pub struct Encoder {
     scratch: u64
     /// Pictures the encoder has asked for and not been given.
     wants: u64 = 0
+    /// It has given all it held since `drain`.
+    drained: bool = false
     surfaces: Vec<u64> = []
     queue: Vec<Shot> = []
     next: u64 = 0
@@ -210,6 +212,7 @@ pub fn Encoder.poll(mut e: Encoder) -> Vec<Packet> needs { Os, std.Unsafe } fail
         let kind = rd32(e.scratch, 0)
         release(event)
         if kind == METransformNeedInput { e.wants += 1 }
+        if kind == METransformDrainComplete { e.drained = true }
         if kind == METransformHaveOutput { if e.output()? is .Some(p) { done.push(p) } }
     }
     e.feed()?
@@ -264,7 +267,15 @@ pub fn Encoder.drain(e: Encoder) needs { Os, std.Unsafe } {
     let _ = Call.i2(method(e.mft, IMFTransform_ProcessMessage), e.mft, 1, 0)
 }
 
-pub fn Encoder.close(e: Encoder) needs { Os, std.Unsafe } {
+pub fn Encoder.close(mut e: Encoder) needs { Os, std.Unsafe } {
+    // NVIDIA's encoder crashes the program when it is let go while one of its threads is still at a picture.
+    e.queue.clear()
+    if !e.drained { e.drain() }
+    let since = now()
+    while !e.drained && now() - since < clip.SECOND / 2 {
+        let _ = try { e.poll()? } catch { Error { .. } => break }
+        Api.sleep(1)
+    }
     let _ = Call.i2(method(e.mft, IMFTransform_ProcessMessage), e.mft, 0, 0)
     let _ = Call.i2(method(e.mft, IMFTransform_ProcessMessage), e.mft, 0x1000_0001, 0)
     // An asynchronous encoder keeps its threads and sessions until it is told to stop.
