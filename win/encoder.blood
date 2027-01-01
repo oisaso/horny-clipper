@@ -112,10 +112,11 @@ pub fn Encoder.open(gpu: Gpu, w: u32, h: u32, fps: u32, kbps: u32, codec: clip.C
     let api = query(mft, IID_ICodecAPI)
     if api != 0 {
         let bps = kbps * 1000
-        // Variable rate with a ceiling: a still desktop costs almost nothing.
+        // Variable rate with a ceiling: a still desktop costs almost nothing. A busy game spends all of the ceiling,
+        // and pictures look no better with one above the rate.
         option(api, scratch, CODECAPI_AVEncCommonRateControlMode, 1)
         option(api, scratch, CODECAPI_AVEncCommonMeanBitRate, bps)
-        option(api, scratch, CODECAPI_AVEncCommonMaxBitRate, bps / 2 * 3)
+        option(api, scratch, CODECAPI_AVEncCommonMaxBitRate, bps)
         option(api, scratch, CODECAPI_AVEncMPVGOPSize, fps * keys)
         option(api, scratch, CODECAPI_AVEncMPVDefaultBPictureCount, 0)
     }

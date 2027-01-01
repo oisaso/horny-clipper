@@ -62,7 +62,7 @@ priv fn rate_of(times: [i64]) -> u32 {
 }
 
 /// As sharp as clips are recorded at most.
-priv const SHARP: f64 = 32.0
+priv const SHARP: f64 = 12.0
 /// Pictures the encoder may hold. It has eight places for them.
 priv const HELD: u64 = 5
 /// More than it ever holds.

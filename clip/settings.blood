@@ -147,9 +147,10 @@ pub fn Settings.toggle_shown(mut s: Settings, what: What) {
 @derive(Copy, Eq) pub enum Preset { Low, Medium, High, Custom }
 
 /// How sharp each preset is: megabits per second for H.264 at 1080p and 60 fps. The others follow.
-priv const LOW: f64 = 14.0
-priv const MEDIUM: f64 = 15.0
-priv const HIGH: f64 = 32.0
+/// Measured against far larger files of fast games (VMAF): 12 scores 96 to 98 of 100, and 32 only 99.
+priv const LOW: f64 = 9.0
+priv const MEDIUM: f64 = 8.0
+priv const HIGH: f64 = 12.0
 
 /// What the encoder is asked for.
 @derive(Copy, Eq) pub struct Video { pub width: u32, pub height: u32, pub fps: u32, pub mbps: u32, pub codec: Codec }
@@ -333,20 +334,20 @@ test "settings keep defaults for missing fields and refuse silly ones" {
 test "new installations start at High, the display's own size" {
     let s = Settings {}
     assert s.preset() == .High && s.codec() == .H264
-    assert s.video(2560, 1440) == Video { width: 2560, height: 1440, fps: 60, mbps: 49, codec: .H264 }
-    assert s.video(1920, 1080).mbps == 32 && s.video(3840, 2160).mbps == 91
+    assert s.video(2560, 1440) == Video { width: 2560, height: 1440, fps: 60, mbps: 18, codec: .H264 }
+    assert s.video(1920, 1080).mbps == 12 && s.video(3840, 2160).mbps == 34
     s.use_preset(.Medium, 2160)
     assert s.video(3840, 2160).height == 1440 && s.video(2560, 1440).height == 1080 && s.video(1920, 1080).height == 1080
     s.use_preset(.Low, 1080)
-    assert s.video(1920, 1080) == Video { width: 1280, height: 720, fps: 60, mbps: 8, codec: .H264 }
+    assert s.video(1920, 1080) == Video { width: 1280, height: 720, fps: 60, mbps: 5, codec: .H264 }
 }
 
 test "HEVC and AV1 need fewer bits for the same picture" {
     let s = Settings {}
     s.set_codec(.Hevc)
-    assert s.hevc && !s.av1 && s.video(2560, 1440).mbps == 32
+    assert s.hevc && !s.av1 && s.video(2560, 1440).mbps == 12
     s.set_codec(.Av1)
-    assert !s.hevc && s.av1 && s.codec() == .Av1 && s.video(2560, 1440).mbps == 27
+    assert !s.hevc && s.av1 && s.codec() == .Av1 && s.video(2560, 1440).mbps == 10
     assert Settings.read(std.json.encode(s)).codec() == .Av1
 }
 
@@ -354,7 +355,7 @@ test "custom starts from the preset it was, and keeps what is chosen" {
     let s = Settings {}
     s.use_preset(.Custom, 1440)
     assert s.preset() == .Custom && s.height == 0 && s.fps == 60 && s.mbps == 0
-    assert s.video(2560, 1440).mbps == 49
+    assert s.video(2560, 1440).mbps == 18
     s.fps = 120
     s.mbps = 50
     s.height = 1080
